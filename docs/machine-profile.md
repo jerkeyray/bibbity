@@ -27,7 +27,9 @@ The ceilings every number in bibbity is judged against (PR-1). Static fields com
 | Measured bandwidth: 1 thread / P-cores / all cores | M0 bandwidth bench | 64 / 76 / 121 GiB/s (69 / 82 / 129 GB/s) |
 | Measured NEON fp32 peak: 1 thread / P-cores / all cores | M0 FMA bench (16 chains) | 139 / 503 / 905 GFLOP/s |
 | Ridge point (peak FLOP/s ÷ bandwidth): 1 thread / P-cores / all cores | computed | 2.0 / 6.1 / 7.0 flop/byte |
-| L1 / L2 / SLC cliffs from bandwidth-vs-size | M0 sweep |  |
+| Triad (STREAM count, 3 arrays): 1 thread / P-cores / all cores | M0 triad bench | 106 / 108 / 126 GiB/s |
+| Read bandwidth vs buffer size, 1 thread | M0 size sweep (8 chains) | ≤128 KiB: ~190 GiB/s (L1) · 256 KiB–1 MiB: ~129 · 2–16 MiB: 116 → 104 (L2) · 32 MiB: 88 · ≥64 MiB: ~71 (RAM) |
+| Cliffs | M0 size sweep | L1 at 128 → 256 KiB (matches sysctl 128 KiB); L2 at 16 → 32 MiB (matches 16 MiB); no separate SLC cliff |
 
 ## Notes
 
