@@ -18,6 +18,14 @@ Tensor::Tensor(std::initializer_list<std::int64_t> shape) {
     allocate(static_cast<int>(shape.size()), dims);
 }
 
+Tensor::Tensor(std::span<const std::int64_t> shape) {
+    BIBBITY_CHECK(shape.size() >= 1 && shape.size() <= static_cast<std::size_t>(kMaxRank),
+                  "tensor rank must be 1..4");
+    Dims dims{};
+    std::copy(shape.begin(), shape.end(), dims.begin());
+    allocate(static_cast<int>(shape.size()), dims);
+}
+
 Tensor Tensor::zeros(std::initializer_list<std::int64_t> shape) {
     Tensor t(shape);
     std::fill_n(t.data(), t.numel(), 0.0f);

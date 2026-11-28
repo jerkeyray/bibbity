@@ -21,7 +21,11 @@ cmake --workflow --preset tsan       # ThreadSanitizer build + test
 cmake --preset profile && cmake --build --preset profile   # release + -g for Instruments
 ./build/release/bench/bibbity_bench  # all benchmarks (--benchmark_filter=... to narrow)
 scripts/leaks.sh                     # tests under `leaks --atExit` (release build, skips death tests: they hang under leaks)
+scripts/check_all.sh                 # everything: debug, tsan, release with all golden prompts, leaks (golden may not skip)
+./build/release/bibbity load models/Qwen3.5-0.8B [--willneed]   # load timing and page faults
 ```
+
+- **Golden tests** (`tests/golden/`) need `models/` and `golden/`. Without them they skip, so a clean clone stays green; `BIBBITY_REQUIRE_GOLDEN=1` turns a skip into a failure. By default only the 24-token prompt runs (44 s under ASan); `BIBBITY_GOLDEN_ALL=1` adds the 36- and 634-token prompts (the long one takes ~80 s in release with the naive kernels). `BIBBITY_MODEL_DIR` overrides the model path.
 
 - Tests: any `tests/**/*_test.cpp` is compiled into `bibbity_tests` and discovered by ctest. `BIBBITY_SOURCE_DIR` is defined for locating `golden/` and fixtures.
 - Exception: `tests/allocation/` builds its own binary, `bibbity_alloc_tests`. It replaces the global `operator new` to count allocations, which would take over from ASan's in the main binary.

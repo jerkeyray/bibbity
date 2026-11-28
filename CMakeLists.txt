@@ -102,6 +102,7 @@ if(BIBBITY_BUILD_TESTS)
   list(FILTER BIBBITY_TEST_SOURCES EXCLUDE REGEX ".*/tests/allocation/.*")
   add_executable(bibbity_tests ${BIBBITY_TEST_SOURCES})
   target_link_libraries(bibbity_tests PRIVATE bibbity_core GTest::gtest_main)
+  target_include_directories(bibbity_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)  # test_paths.h
   target_compile_definitions(bibbity_tests PRIVATE
     BIBBITY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   gtest_discover_tests(bibbity_tests

@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <memory>
 #include <new>
+#include <span>
 #include <type_traits>
 
 #include "runtime/check.h"
@@ -65,6 +66,8 @@ class Tensor {
   public:
     Tensor() = default;  // empty: no data, rank 0
     explicit Tensor(std::initializer_list<std::int64_t> shape);
+    // Same, for a shape known only at runtime (e.g. read from a checkpoint header).
+    explicit Tensor(std::span<const std::int64_t> shape);
 
     static Tensor zeros(std::initializer_list<std::int64_t> shape);
 

@@ -1,0 +1,111 @@
+#include "model/weights.h"
+
+#include <filesystem>
+#include <initializer_list>
+#include <utility>
+
+namespace bibbity {
+
+namespace {
+
+constexpr const char* kPrefix = "model.language_model.";
+
+// Loads into `dst` and records the first error. Keeps each weight to one line below.
+class Loader {
+  public:
+    Loader(const Safetensors& st) : st_(st) {}
+
+    void get(Tensor& dst, const std::string& name, std::initializer_list<std::int64_t> shape,
+             std::initializer_list<std::int64_t> as_shape = {}) {
+        if (!error_.empty()) {
+            return;  // already failed: report the first problem only
+        }
+        const std::vector<std::int64_t> s(shape);
+        const std::vector<std::int64_t> a(as_shape);
+        Result<Tensor> t = st_.load_fp32(kPrefix + name, s, a);
+        if (!t) {
+            error_ = t.error();
+            return;
+        }
+        dst = std::move(t).value();
+    }
+
+    const std::string& error() const { return error_; }
+
+  private:
+    const Safetensors& st_;
+    std::string error_;
+};
+
+}  // namespace
+
+Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c) {
+    Loader L(st);
+    ModelWeights w;
+    L.get(w.embed, "embed_tokens.weight", {c.vocab, c.hidden});
+    L.get(w.final_norm, "norm.weight", {c.hidden});
+
+    w.layers.resize(static_cast<std::size_t>(c.n_layers()));
+    for (std::int64_t i = 0; i < c.n_layers(); ++i) {
+        LayerWeights& lw = w.layers[static_cast<std::size_t>(i)];
+        lw.type = c.layers[static_cast<std::size_t>(i)];
+        const std::string p = "layers." + std::to_string(i) + ".";
+        L.get(lw.input_norm, p + "input_layernorm.weight", {c.hidden});
+        L.get(lw.post_norm, p + "post_attention_layernorm.weight", {c.hidden});
+        L.get(lw.mlp.gate, p + "mlp.gate_proj.weight", {c.intermediate, c.hidden});
+        L.get(lw.mlp.up, p + "mlp.up_proj.weight", {c.intermediate, c.hidden});
+        L.get(lw.mlp.down, p + "mlp.down_proj.weight", {c.hidden, c.intermediate});
+
+        if (lw.type == LayerType::Attention) {
+            const std::string a = p + "self_attn.";
+            AttentionWeights& at = lw.attn;
+            L.get(at.q_proj, a + "q_proj.weight", {c.q_proj_rows(), c.hidden});
+            L.get(at.k_proj, a + "k_proj.weight", {c.kv_dim(), c.hidden});
+            L.get(at.v_proj, a + "v_proj.weight", {c.kv_dim(), c.hidden});
+            L.get(at.o_proj, a + "o_proj.weight", {c.hidden, c.attn_out_dim()});
+            L.get(at.q_norm, a + "q_norm.weight", {c.head_dim});
+            L.get(at.k_norm, a + "k_norm.weight", {c.head_dim});
+        } else {
+            const std::string d = p + "linear_attn.";
+            DeltaNetWeights& dn = lw.delta;
+            L.get(dn.in_proj_qkv, d + "in_proj_qkv.weight", {c.lin_qkv_dim(), c.hidden});
+            L.get(dn.in_proj_z, d + "in_proj_z.weight", {c.lin_v_total(), c.hidden});
+            L.get(dn.in_proj_a, d + "in_proj_a.weight", {c.lin_v_heads, c.hidden});
+            L.get(dn.in_proj_b, d + "in_proj_b.weight", {c.lin_v_heads, c.hidden});
+            // Depthwise conv weight is stored [C, 1, K]; the middle 1 is in_channels / groups.
+            L.get(dn.conv, d + "conv1d.weight", {c.lin_qkv_dim(), 1, c.conv_kernel},
+                  {c.lin_qkv_dim(), c.conv_kernel});
+            L.get(dn.dt_bias, d + "dt_bias", {c.lin_v_heads});
+            L.get(dn.a_log, d + "A_log", {c.lin_v_heads});
+            L.get(dn.norm, d + "norm.weight", {c.lin_v_dim});
+            L.get(dn.out_proj, d + "out_proj.weight", {c.hidden, c.lin_v_total()});
+        }
+    }
+    if (!L.error().empty()) {
+        return Error{L.error()};
+    }
+    return w;
+}
+
+Result<std::string> find_checkpoint(const std::string& model_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string found;
+    int count = 0;
+    for (const auto& e : fs::directory_iterator(model_dir, ec)) {
+        if (e.path().extension() == ".safetensors") {
+            found = e.path().string();
+            ++count;
+        }
+    }
+    if (ec) {
+        return err("cannot read ", model_dir, ": ", ec.message());
+    }
+    if (count != 1) {
+        return err(model_dir, ": expected exactly one .safetensors file, found ",
+                   std::to_string(count));
+    }
+    return found;
+}
+
+}  // namespace bibbity
