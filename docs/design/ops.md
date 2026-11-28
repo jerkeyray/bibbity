@@ -30,7 +30,7 @@ Naive reference ops in `src/ops/ops.h`. Simple, correct, single-threaded, no SIM
 
 ## Precision
 - Accumulation is float32, in order, like the reference model's fp32 path.
-- RoPE angles are computed in double. HF computes them in float32; at large positions the two can drift apart. **Check at M3** against the golden dumps, and mirror float32 if needed.
+- RoPE angles are computed in double. HF computes them in float32. Checked at M2 (`tools/precision_study.py`): up to position 633 both give the same error vs HF (~4e-5 on logits), so double stays.
 
 ## Testing
 - `tools/make_op_fixtures.py` writes `tests/unit/op_fixtures.h`. Inputs are float32; expected outputs are computed in float64 from those exact inputs, then rounded to float32. Fixed seed, byte-identical reruns.

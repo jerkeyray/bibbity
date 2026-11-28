@@ -43,7 +43,11 @@ uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B tools
 uv run --project tools python tools/golden_dump.py models/Qwen3.5-0.8B           # writes golden/
 uv run --project tools python tools/golden_dump.py models/Qwen3.5-0.8B --verify  # byte-identical check
 uv run --project tools python tools/make_op_fixtures.py                          # M1 op fixtures → tests/unit/op_fixtures.h
+uv run --project tools python tools/reference.py models/Qwen3.5-0.8B --all --greedy 32   # M2 NumPy forward vs golden/
+uv run --project tools python tools/precision_study.py models/Qwen3.5-0.8B       # M2 prove-it: bf16, per-op fp32, RoPE angles
 ```
+
+- `tools/reference.py` is the whole text model in NumPy: weights read straight from safetensors (bf16 → fp32 by bit shift), DeltaNet in recurrent form. It compares every intermediate with `golden/`, and `--dtype float64` gives a near-exact answer for error studies.
 
 - The reference always runs on CPU in fp32 (never MPS), single-threaded, eager attention, so dumps are reproducible.
 - Golden prompts live in `tools/prompts/*.txt` (short chat, code, and a ~650-token long prompt). Chat template with `enable_thinking=False` (CR-5).
