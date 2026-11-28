@@ -20,7 +20,7 @@ cmake --workflow --preset release    # -O3 -mcpu=apple-m5; configure + build + t
 cmake --workflow --preset tsan       # ThreadSanitizer build + test
 cmake --preset profile && cmake --build --preset profile   # release + -g for Instruments
 ./build/release/bench/bibbity_bench  # all benchmarks (--benchmark_filter=... to narrow)
-scripts/leaks.sh                     # tests under `leaks --atExit` (release build)
+scripts/leaks.sh                     # tests under `leaks --atExit` (release build, skips death tests: they hang under leaks)
 ```
 
 - Tests: any `tests/**/*_test.cpp` is compiled into `bibbity_tests` and discovered by ctest. `BIBBITY_SOURCE_DIR` is defined for locating `golden/` and fixtures.

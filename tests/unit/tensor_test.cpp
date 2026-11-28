@@ -179,6 +179,9 @@ TEST(TensorDeathTest, BadShapesAbort) {
     EXPECT_DEATH(Tensor({0, 3}), "check failed");
     EXPECT_DEATH(Tensor({-1}), "check failed");
     EXPECT_DEATH(Tensor({1, 1, 1, 1, 1}), "rank must be 1..4");
+    // 2^62 elements fits in int64, but 2^62 * 4 bytes wraps size_t to 0: must abort, not
+    // allocate a tiny buffer.
+    EXPECT_DEATH(Tensor({std::int64_t{1} << 31, std::int64_t{1} << 31}), "tensor too large");
 }
 
 TEST(TensorDeathTest, OutOfRangeAborts) {

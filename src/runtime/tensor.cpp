@@ -28,12 +28,18 @@ void Tensor::allocate(int rank, const Dims& shape) {
     rank_ = rank;
     shape_ = shape;
 
+    // The byte count below is numel * 4, then rounded up by up to 127. Cap numel so neither
+    // step can overflow; otherwise a huge shape would wrap to a tiny allocation.
+    // (2^64 - 1 - 128) / 4 is about 2^62, which also fits in int64.
+    constexpr std::int64_t kMaxNumel = static_cast<std::int64_t>(
+        (std::numeric_limits<std::size_t>::max() - kAlignment) / sizeof(float));
+
     // Row-major strides, last dim first: stride[last] = 1, stride[d] = stride[d+1] * shape[d+1].
     std::int64_t n = 1;
     for (int d = rank - 1; d >= 0; --d) {
         const auto i = static_cast<std::size_t>(d);
         BIBBITY_CHECK(shape[i] > 0, "every dimension must be > 0");
-        BIBBITY_CHECK(n <= std::numeric_limits<std::int64_t>::max() / shape[i], "tensor too large");
+        BIBBITY_CHECK(n <= kMaxNumel / shape[i], "tensor too large");
         strides_[i] = n;
         n *= shape[i];
     }

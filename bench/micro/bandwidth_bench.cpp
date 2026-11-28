@@ -80,9 +80,12 @@ void BM_ReadBandwidth16(benchmark::State& state) {
     // Mark the thread urgent so macOS prefers P-cores (it can't be pinned to a core).
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
-    const auto n_bytes =
+    // Round down to whole 16-float steps: 1 GiB / 3, 6 or 10 threads isn't a multiple of 16,
+    // and the loop below reads 16 floats at a time, so a partial last step reads past the end.
+    const std::size_t per_thread =
         static_cast<std::size_t>(state.range(0)) / static_cast<std::size_t>(state.threads());
-    const std::size_t n = n_bytes / sizeof(float);
+    const std::size_t n = per_thread / sizeof(float) / 16 * 16;
+    const std::size_t n_bytes = n * sizeof(float);
 
     std::vector<float> buf(n, 1.0f);
     const float* p = buf.data();
