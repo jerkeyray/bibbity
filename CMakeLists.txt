@@ -25,6 +25,10 @@ add_library(bibbity_flags INTERFACE)
 target_compile_options(bibbity_flags INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion
   $<$<NOT:$<CONFIG:Debug>>:-mcpu=${BIBBITY_MCPU}>
+  # Apple clang's machine outliner pulls repeated instruction runs out into OUTLINED_FUNCTION_*
+  # helpers even at -O3; inside a hot loop that adds a call/return per pass (cost 18% in the
+  # M0 FMA bench). Off for engine, tests and benches in optimized builds.
+  $<$<NOT:$<CONFIG:Debug>>:-mno-outline>
 )
 if(BIBBITY_VEC_REPORT)
   target_compile_options(bibbity_flags INTERFACE
@@ -124,8 +128,5 @@ if(BIBBITY_BUILD_BENCH)
   file(GLOB_RECURSE BIBBITY_BENCH_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/bench/*_bench.cpp)
   add_executable(bibbity_bench ${BIBBITY_BENCH_SOURCES})
   target_link_libraries(bibbity_bench PRIVATE bibbity_core benchmark::benchmark_main)
-  # Apple clang's machine outliner pulls repeated instruction runs out into OUTLINED_FUNCTION_*
-  # helpers, even at -O3. Inside a hot loop that adds a call/return per pass (seen in the FMA bench).
-  target_compile_options(bibbity_bench PRIVATE $<$<NOT:$<CONFIG:Debug>>:-mno-outline>)
   set_target_properties(bibbity_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bench)
 endif()

@@ -1,6 +1,6 @@
 # Ops (M1)
 
-Naive reference ops in `src/ops/ops.h`. Simple, correct, single-threaded, no SIMD. Later milestones add fast versions (M5 GEMV, M6 GEMM) and test them against these.
+Naive reference ops in `src/ops/ops.h`. Simple, correct, single-threaded, no SIMD. Later milestones add fast versions (M7 GEMV, M8 GEMM, M9 attention and DeltaNet) and test them against these.
 
 ## Conventions
 - **Views in, views out.** Inputs are `ConstTensorView`, outputs `TensorView`. Ops never allocate and never own: the caller passes the output buffer. So the forward pass decides every allocation, and the allocation counter can prove the hot path allocates nothing.

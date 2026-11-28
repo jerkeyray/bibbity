@@ -9,7 +9,7 @@ namespace {
 
 // Dot product of two length-k float rows, accumulated in float32 in order. This is the
 // naive version: one dependency chain, so it runs at FMA latency, not throughput (see the
-// M0 FMA bench: 1 chain = ~10 GFLOP/s vs 139 with 16). Fast versions come at M5/M6.
+// M0 FMA bench: 1 chain = ~10 GFLOP/s vs 139 with 16). Fast versions come at M7/M8.
 float dot(const float* a, const float* b, std::int64_t k) {
     float sum = 0.0f;
     for (std::int64_t i = 0; i < k; ++i) {
