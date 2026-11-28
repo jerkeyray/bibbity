@@ -24,6 +24,7 @@ scripts/leaks.sh                     # tests under `leaks --atExit` (release bui
 ```
 
 - Tests: any `tests/**/*_test.cpp` is compiled into `bibbity_tests` and discovered by ctest. `BIBBITY_SOURCE_DIR` is defined for locating `golden/` and fixtures.
+- Exception: `tests/allocation/` builds its own binary, `bibbity_alloc_tests`. It replaces the global `operator new` to count allocations, which would take over from ASan's in the main binary.
 - Benches: any `bench/**/*_bench.cpp` is compiled into `bibbity_bench`.
 - Engine: every `src/**/*.cpp` except `main.cpp` goes into `bibbity_core`; the `bibbity` CLI builds once `src/main.cpp` exists.
 - Vectorization remarks: `cmake --preset release -DBIBBITY_VEC_REPORT=ON`.

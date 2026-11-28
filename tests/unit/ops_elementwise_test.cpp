@@ -89,5 +89,15 @@ TEST(OpsElementwiseDeathTest, ShapeMismatchAborts) {
     EXPECT_DEATH(ops::silu(b.view(), out.view()), "out shape must match input");
 }
 
+// out shifted one float past x: each write would clobber the next input before it's read
+// (silu gave 0.0 instead of 0.731 before this was checked).
+TEST(OpsElementwiseDeathTest, ShiftedOverlapAborts) {
+    Tensor t({9});
+    const ConstTensorView in = t.view().slice(0, 8);
+    const TensorView out = t.view().slice(1, 9);
+    EXPECT_DEATH(ops::silu(in, out), "not overlap");
+    EXPECT_DEATH(ops::add(in, in, out), "not overlap");
+}
+
 }  // namespace
 }  // namespace bibbity

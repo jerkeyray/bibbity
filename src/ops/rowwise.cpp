@@ -15,9 +15,8 @@ void check_row_op(ConstTensorView x, TensorView out) {
     BIBBITY_CHECK(x.rank() >= 1, "row op needs rank >= 1");
     BIBBITY_CHECK(x.is_contiguous() && out.is_contiguous(), "row op needs contiguous views");
     BIBBITY_CHECK(detail::same_shape(x, out), "row op: out shape must match input");
-    BIBBITY_CHECK(
-        x.data() == out.data() || !detail::overlaps(x.data(), x.numel(), out.data(), out.numel()),
-        "row op: out must be x itself or not overlap it");
+    BIBBITY_CHECK(detail::same_or_disjoint(x.data(), x.numel(), out.data(), out.numel()),
+                  "row op: out must be x itself or not overlap it");
 }
 
 void check_weight(ConstTensorView x, ConstTensorView w) {

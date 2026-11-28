@@ -258,7 +258,10 @@ def deltanet(x, W, pre, cfg: Config, p: Precision):
     beta = sigmoid(linear(x, W(pre + "in_proj_b.weight"), p), p)            # [T, H] write strength
     a = linear(x, W(pre + "in_proj_a.weight"), p)
     # decay rate g < 0, so exp(g) in (0, 1): how much of the old state survives each step
-    g = -np.exp(W(pre + "A_log", np.float64)) * softplus(a + W(pre + "dt_bias", np.float64), p)
+    # A_log and dt_bias at the run's precision: loading them as float64 would silently
+    # promote g (and the decay) to float64 even in a float32 run. HF computes this in fp32.
+    act = p["act"]
+    g = -np.exp(W(pre + "A_log", act)) * softplus(a.astype(act) + W(pre + "dt_bias", act), p)
 
     q = l2norm(q, 1e-6, p) / np.sqrt(DK)
     k = l2norm(k, 1e-6, p)
@@ -293,7 +296,9 @@ def forward(weights: Weights, cfg: Config, ids: np.ndarray, p: Precision, keep: 
     W = lambda name, dtype=np.float32: weights.get("model.language_model." + name, dtype)
     acc = p["matmul"]  # the residual stream lives at matmul precision
     saved: dict[str, np.ndarray] = {}
-    save = (lambda k, a: saved.__setitem__(k, np.asarray(a, np.float64))) if keep else (lambda k, a: None)
+    # Kept at the run's own precision (half the memory of float64: ~325 MB for the 634-token
+    # prompt). Every op returns a new array, so nothing saved is modified later.
+    save = (lambda k, a: saved.__setitem__(k, a)) if keep else (lambda k, a: None)
 
     table = W("embed_tokens.weight")
     h = table[ids].astype(acc)                                # [T, 1024]
@@ -347,7 +352,7 @@ def compare(saved: dict[str, np.ndarray], gdir: Path) -> tuple[float, list[str]]
     keys = ["embed"] + [k for k in saved if k.startswith("layer_")] + ["final_norm", "logits"]
     for key in keys:
         ref = np.load(gdir / f"{key}.npy").astype(np.float64)
-        ours = saved[key]
+        ours = saved[key].astype(np.float64)
         if ours.shape != ref.shape:
             raise SystemExit(f"{key}: shape {ours.shape} vs golden {ref.shape}")
         err = float(np.abs(ours - ref).max())

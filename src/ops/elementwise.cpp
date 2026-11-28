@@ -12,12 +12,18 @@ void check_unary(ConstTensorView x, TensorView out) {
     BIBBITY_CHECK(x.is_contiguous() && out.is_contiguous(),
                   "elementwise op needs contiguous views");
     BIBBITY_CHECK(detail::same_shape(x, out), "elementwise op: out shape must match input");
+    // In place is fine (element i is read before it's written). A shifted overlap isn't:
+    // if out starts one float after x, writing out[i] overwrites x[i+1] before it's read.
+    BIBBITY_CHECK(detail::same_or_disjoint(x.data(), x.numel(), out.data(), out.numel()),
+                  "elementwise op: out must be the input itself or not overlap it");
 }
 
 void check_binary(ConstTensorView a, ConstTensorView b, TensorView out) {
     check_unary(a, out);
     BIBBITY_CHECK(b.is_contiguous(), "elementwise op needs contiguous views");
     BIBBITY_CHECK(detail::same_shape(a, b), "elementwise op: inputs must have the same shape");
+    BIBBITY_CHECK(detail::same_or_disjoint(b.data(), b.numel(), out.data(), out.numel()),
+                  "elementwise op: out must be the input itself or not overlap it");
 }
 
 // Sigmoid without overflow. The textbook 1 / (1 + exp(-x)) computes exp(-x), which

@@ -105,6 +105,18 @@ TEST(OpsRowwise, ExtraDimsAreRows) {
     EXPECT_TRUE(all_close(out.view(), c::out, kAtol, kRtol));
 }
 
+// An empty rank-1 slice has 0 rows. Used to be 0 / 0 in rows_of (UBSan: division by zero).
+TEST(OpsRowwise, EmptyViewIsANoOp) {
+    Tensor t({8});
+    const TensorView empty = t.view().slice(3, 3);
+    ops::softmax(empty, empty);
+    ops::l2norm(empty, 1e-6f, empty);
+    Tensor two_d({4, 16});
+    const TensorView empty_rows = two_d.view().slice(2, 2);  // shape [0, 16]
+    ops::softmax(empty_rows, empty_rows);
+    SUCCEED();
+}
+
 TEST(OpsRowwiseDeathTest, BadArgumentsAbort) {
     const Tensor x({3, 16});
     const Tensor w_short({15});
