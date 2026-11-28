@@ -42,6 +42,7 @@ uv run --project tools python tools/inspect_weights.py models/Qwen3.5-0.8B --qui
 uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B tools/prompts/short_chat.txt --show
 uv run --project tools python tools/golden_dump.py models/Qwen3.5-0.8B           # writes golden/
 uv run --project tools python tools/golden_dump.py models/Qwen3.5-0.8B --verify  # byte-identical check
+uv run --project tools python tools/make_op_fixtures.py                          # M1 op fixtures → tests/unit/op_fixtures.h
 ```
 
 - The reference always runs on CPU in fp32 (never MPS), single-threaded, eager attention, so dumps are reproducible.

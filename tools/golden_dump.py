@@ -80,7 +80,7 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
         p = f"layer_{li:02d}"
         mixer = layer.linear_attn if layer_types[li] == "linear_attention" else layer.self_attn
         hooks += [
-            layer.register_forward_pre_hook(lambda m, a, kw=None, p=p: save(f"{p}.in", a[0])),
+            layer.register_forward_pre_hook(lambda m, a, p=p: save(f"{p}.in", a[0])),
             layer.input_layernorm.register_forward_hook(lambda m, i, o, p=p: save(f"{p}.mixer_in", o)),
             mixer.register_forward_hook(
                 lambda m, i, o, p=p: save(f"{p}.mixer", o[0] if isinstance(o, tuple) else o)
@@ -106,7 +106,7 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
         with torch.no_grad():
             gen = model.generate(
                 input_ids=input_ids, max_new_tokens=greedy, do_sample=False,
-                pad_token_id=tok.pad_token_id or tok.eos_token_id,
+                pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
             )
         saved["greedy"] = gen[0, len(ids):].numpy().astype(np.int32)
 
@@ -166,6 +166,8 @@ def main() -> None:
                 for k, v in new["files"].items():
                     if old.get(k, {}).get("sha256") != v["sha256"]:
                         print(f"  MISMATCH {f.stem}/{k}"); ok = False
+                for k in sorted(set(old) - set(new["files"])):
+                    print(f"  MISSING from new dump {f.stem}/{k}"); ok = False
         print("verify:", "byte-identical" if ok else "FAILED")
         raise SystemExit(0 if ok else 1)
 

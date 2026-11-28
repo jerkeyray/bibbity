@@ -1,0 +1,103 @@
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "ops/check_shapes.h"
+#include "ops/ops.h"
+
+namespace bibbity::ops {
+
+void embedding(ConstTensorView table, std::span<const std::int32_t> ids, TensorView out) {
+    BIBBITY_CHECK(table.rank() == 2 && out.rank() == 2, "embedding: table [V, H], out [T, H]");
+    BIBBITY_CHECK(table.is_contiguous() && out.is_contiguous(), "embedding needs contiguous views");
+    const std::int64_t vocab = table.shape(0);
+    const std::int64_t hidden = table.shape(1);
+    BIBBITY_CHECK(out.shape(0) == static_cast<std::int64_t>(ids.size()),
+                  "embedding: out needs one row per id");
+    BIBBITY_CHECK(out.shape(1) == hidden, "embedding: out row length must equal table's");
+
+    for (std::size_t t = 0; t < ids.size(); ++t) {
+        const std::int64_t id = ids[t];
+        // An id from a bad tokenizer or file would read outside the table: always check.
+        BIBBITY_CHECK(id >= 0 && id < vocab, "embedding: token id out of range");
+        const float* src = table.data() + id * hidden;
+        float* dst = out.data() + static_cast<std::int64_t>(t) * hidden;
+        for (std::int64_t h = 0; h < hidden; ++h) {
+            dst[h] = src[h];
+        }
+    }
+}
+
+void rope(TensorView x, std::span<const std::int64_t> positions, std::int64_t rotary_dim,
+          double theta) {
+    BIBBITY_CHECK(x.rank() == 3 && x.is_contiguous(),
+                  "rope: x must be contiguous [T, heads, head_dim]");
+    const std::int64_t seq = x.shape(0);
+    const std::int64_t heads = x.shape(1);
+    const std::int64_t head_dim = x.shape(2);
+    BIBBITY_CHECK(static_cast<std::int64_t>(positions.size()) == seq,
+                  "rope: one position per token");
+    BIBBITY_CHECK(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= head_dim,
+                  "rope: rotary_dim must be even and in (0, head_dim]");
+    const std::int64_t half = rotary_dim / 2;
+
+    for (std::int64_t t = 0; t < seq; ++t) {
+        const auto pos = static_cast<double>(positions[static_cast<std::size_t>(t)]);
+        for (std::int64_t i = 0; i < half; ++i) {
+            // Angle in double: theta = 1e7 makes high pairs turn very slowly, and at large
+            // positions a float32 angle would lose digits before sin/cos even run. HF does
+            // this in float32; if the M3 golden tests disagree, mirror that instead.
+            const double inv_freq =
+                std::pow(theta, -2.0 * static_cast<double>(i) / static_cast<double>(rotary_dim));
+            const double angle = pos * inv_freq;
+            const auto c = static_cast<float>(std::cos(angle));
+            const auto s = static_cast<float>(std::sin(angle));
+            // Same angle for every head at this token, so compute it once and loop heads.
+            for (std::int64_t h = 0; h < heads; ++h) {
+                float* v = x.data() + (t * heads + h) * head_dim;
+                const float x1 = v[i];
+                const float x2 = v[i + half];
+                // Rotate the 2-D point (x1, x2) by `angle`. With rotate_half([x1, x2]) =
+                // [-x2, x1], HF's x*cos + rotate_half(x)*sin is exactly this.
+                v[i] = x1 * c - x2 * s;
+                v[i + half] = x2 * c + x1 * s;
+            }
+        }
+        // dims rotary_dim..head_dim: untouched (partial RoPE)
+    }
+}
+
+void conv1d_causal(ConstTensorView x, ConstTensorView w, TensorView out) {
+    BIBBITY_CHECK(x.rank() == 2 && w.rank() == 2 && out.rank() == 2,
+                  "conv1d: x [T, C], w [C, K], out [T, C]");
+    BIBBITY_CHECK(x.is_contiguous() && w.is_contiguous() && out.is_contiguous(),
+                  "conv1d needs contiguous views");
+    const std::int64_t seq = x.shape(0);
+    const std::int64_t channels = x.shape(1);
+    const std::int64_t kernel = w.shape(1);
+    BIBBITY_CHECK(w.shape(0) == channels, "conv1d: w needs one filter per channel");
+    BIBBITY_CHECK(detail::same_shape(x, out), "conv1d: out shape must match x");
+    // Output t reads inputs up to K-1 steps back: writing out[t] into x would corrupt
+    // inputs later outputs still need.
+    BIBBITY_CHECK(!detail::overlaps(x.data(), x.numel(), out.data(), out.numel()),
+                  "conv1d: out must not overlap x");
+
+    const float* px = x.data();
+    const float* pw = w.data();
+    float* po = out.data();
+    for (std::int64_t t = 0; t < seq; ++t) {
+        for (std::int64_t c = 0; c < channels; ++c) {
+            float sum = 0.0f;
+            for (std::int64_t k = 0; k < kernel; ++k) {
+                const std::int64_t src = t - (kernel - 1) + k;  // oldest tap first
+                if (src >= 0) {                                 // before t = 0: zero padding
+                    sum += pw[c * kernel + k] * px[src * channels + c];
+                }
+            }
+            po[t * channels + c] = sum;
+        }
+    }
+}
+
+}  // namespace bibbity::ops
