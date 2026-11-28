@@ -93,6 +93,7 @@ if(BIBBITY_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
   file(GLOB_RECURSE BIBBITY_TEST_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/*_test.cpp)
+  list(FILTER BIBBITY_TEST_SOURCES EXCLUDE REGEX ".*/tests/allocation/.*")
   add_executable(bibbity_tests ${BIBBITY_TEST_SOURCES})
   target_link_libraries(bibbity_tests PRIVATE bibbity_core GTest::gtest_main)
   target_compile_definitions(bibbity_tests PRIVATE
@@ -100,6 +101,18 @@ if(BIBBITY_BUILD_TESTS)
   gtest_discover_tests(bibbity_tests
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     DISCOVERY_MODE PRE_TEST)
+
+  # Allocation tests get their own binary: they replace the global operator new to count
+  # allocations, and a replaced operator new would take over from ASan's own (losing its
+  # new/delete mismatch checks) if it were linked into the main test binary.
+  file(GLOB_RECURSE BIBBITY_ALLOC_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/allocation/*.cpp)
+  if(BIBBITY_ALLOC_SOURCES)
+    add_executable(bibbity_alloc_tests ${BIBBITY_ALLOC_SOURCES})
+    target_link_libraries(bibbity_alloc_tests PRIVATE bibbity_core GTest::gtest_main)
+    gtest_discover_tests(bibbity_alloc_tests
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+      DISCOVERY_MODE PRE_TEST)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------
