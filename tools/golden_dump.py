@@ -41,6 +41,12 @@ from tokenize_prompt import encode
 ROOT = Path(__file__).resolve().parent.parent
 PROMPTS = ROOT / "tools" / "prompts"
 
+# Prompts longer than this save only a few layers: every layer of a 4K-token prompt would
+# be ~2 GB (125 arrays x 16 MB). These four cover both layer types at both ends and the
+# middle: first DeltaNet, first attention, a middle DeltaNet, the last (attention) layer.
+LONG_PROMPT_TOKENS = 2048
+LONG_PROMPT_LAYERS = (0, 3, 12, 23)
+
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -70,6 +76,8 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
     lm = text_model(model)
     layer_types = list(lm.config.layer_types)
     saved: dict[str, np.ndarray] = {}
+    ids = encode(tok, text, raw=False)
+    keep = set(range(len(lm.layers))) if len(ids) <= LONG_PROMPT_TOKENS else set(LONG_PROMPT_LAYERS)
 
     def save(key: str, t: torch.Tensor) -> None:
         saved[key] = t.detach()[0].to(torch.float32).cpu().numpy()  # drop batch dim
@@ -77,6 +85,8 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
     hooks = []
     hooks.append(lm.embed_tokens.register_forward_hook(lambda m, i, o: save("embed", o)))
     for li, layer in enumerate(lm.layers):
+        if li not in keep:
+            continue
         p = f"layer_{li:02d}"
         mixer = layer.linear_attn if layer_types[li] == "linear_attention" else layer.self_attn
         hooks += [
@@ -90,7 +100,6 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
         ]
     hooks.append(lm.norm.register_forward_hook(lambda m, i, o: save("final_norm", o)))
 
-    ids = encode(tok, text, raw=False)
     input_ids = torch.tensor([ids], dtype=torch.long)
     try:
         with torch.no_grad():
@@ -120,6 +129,7 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
         "prompt": name,
         "n_tokens": len(ids),
         "layer_types": layer_types,
+        "layers_saved": sorted(keep),
         "files": files,
         "versions": {
             "torch": torch.__version__, "transformers": transformers.__version__,

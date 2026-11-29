@@ -116,6 +116,7 @@ class Precision:
     """dtype per op group. Each op casts its inputs to its group's dtype and computes there."""
     dtypes: dict[str, type] = field(default_factory=lambda: {g: np.float32 for g in GROUPS})
     rope_like_hf: bool = False  # True: compute RoPE angles in float32 like HF, else in float64
+    state_bf16: bool = False    # True: round the DeltaNet state to bf16 after every update (M4 study)
 
     @staticmethod
     def uniform(dtype) -> "Precision":
@@ -194,6 +195,14 @@ def rope(x, positions, rotary_dim, theta, p: Precision):
     x[..., :half] = x1 * cos - x2 * sin
     x[..., half:rotary_dim] = x2 * cos + x1 * sin
     return x
+
+
+def round_bf16(x: np.ndarray) -> np.ndarray:
+    """Round float32 to the nearest bf16 (ties to even), returned as float32: what storing a
+    tensor in bf16 and reading it back would give."""
+    bits = x.astype(np.float32).view(np.uint32)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return rounded.astype(np.uint32).view(np.float32)
 
 
 def conv1d_causal(x, w, p: Precision):
@@ -275,6 +284,8 @@ def deltanet(x, W, pre, cfg: Config, p: Precision):
         recall = np.einsum("hkv,hk->hv", S, k[t])            # what S currently returns for k_t
         delta = (v[t] - recall) * beta[t][:, None]           # correction toward v_t
         S = S + k[t][:, :, None] * delta[:, None, :]          # write: k_t ⊗ delta
+        if p.state_bf16:
+            S = round_bf16(S).astype(dt)                     # stored in bf16 between tokens
         out[t] = np.einsum("hkv,hk->hv", S, q[t])            # read with q_t
 
     o = rmsnorm_gated(out, W(pre + "norm.weight"), z, cfg.eps, p)          # per head over 128
@@ -351,6 +362,8 @@ def compare(saved: dict[str, np.ndarray], gdir: Path) -> tuple[float, list[str]]
     lines, worst = [], 0.0
     keys = ["embed"] + [k for k in saved if k.startswith("layer_")] + ["final_norm", "logits"]
     for key in keys:
+        if not (gdir / f"{key}.npy").exists():
+            continue  # long prompts save only some layers (see golden_dump.py)
         ref = np.load(gdir / f"{key}.npy").astype(np.float64)
         ours = saved[key].astype(np.float64)
         if ours.shape != ref.shape:
@@ -399,7 +412,11 @@ def main() -> None:
             print("\n".join(lines))
         else:
             print("\n".join(lines[-3:]))  # last layer's mlp, final norm, logits
-        if args.greedy:
+        if args.greedy and len(ids) > 2048:
+            # greedy() recomputes the whole sequence per token (~18 s each at 4K tokens):
+            # the C++ E2E.Long4k test covers greedy at this length instead.
+            print(f"  greedy skipped: {len(ids)} tokens (the C++ E2E.Long4k test covers it)")
+        elif args.greedy:
             ours = greedy(weights, cfg, ids, args.greedy, p)
             ref = list(np.load(gdir / "greedy.npy"))[: len(ours)]
             cut = ref.index(EOS) + 1 if EOS in ref else len(ref)  # compare up to the first <|im_end|>

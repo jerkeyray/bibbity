@@ -1,21 +1,26 @@
-// Golden harness (FR-25): every implemented stage of the C++ engine against the HF fp32
-// dumps from tools/golden_dump.py.
+// Golden harness (FR-25): the C++ engine against the HF fp32 dumps from tools/golden_dump.py.
 //
-// Each stage is fed the *golden* input and compared with the golden output, so errors
-// can't pile up from earlier stages: a failure points at one layer and one step. Reports
-// the first stage outside tolerance, with its max errors.
+// Two kinds of test:
+//   Layers.*   each stage fed the *golden* input, compared with the golden output. Errors
+//              can't pile up, so a failure points at one layer and one step.
+//   E2E.*      the real forward pass: our own outputs feed the next stage, like inference.
+//              Checks every dumped intermediate along the way, the logits, the greedy tokens
+//              (prefill once, then decode one token at a time with the state), and that
+//              prefill + decode gives bit-identical logits to recomputing from scratch.
 //
-// Stages checked (M3): embedding; per layer: input norm, attention mixer (attention layers),
-// post-attention norm, FFN; final norm; last-position logits. DeltaNet mixers come at M4.
-//
-// Prompts: short_chat (24 tokens) always; code and long_context (36 / 634) only with
-// BIBBITY_GOLDEN_ALL=1: naive kernels make the long one take minutes, more under ASan.
+// Which prompts run (naive kernels are slow; ASan and TSan much slower):
+//   always:                 Layers.ShortChat; E2E.ShortChat in optimized builds
+//   BIBBITY_GOLDEN_ALL=1:   all Layers and E2E for short_chat, code, long_context, plus
+//                           Layers.Long4k (only layers 0, 3, 12, 23 are dumped for it)
+//   BIBBITY_GOLDEN_4K=1:    E2E.Long4k (3932 tokens: about 15 minutes with naive kernels)
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -25,17 +30,26 @@
 #include "loader/config.h"
 #include "loader/npy.h"
 #include "loader/safetensors.h"
+#include "model/forward.h"
 #include "model/weights.h"
 #include "ops/ops.h"
+#include "state/state.h"
 #include "test_paths.h"
 
 namespace bibbity {
 namespace {
 
 // Relative to the largest |value| in the golden array. The M2 NumPy reference reached
-// ~7e-6 against these dumps; the C++ naive ops sum in a different order. 1e-4 leaves
-// room for that and still catches any real bug (those are 1e-2 or worse).
+// ~7e-6 against these dumps (chained, through all 24 layers); the C++ naive ops sum in a
+// different order. 1e-4 leaves room for that and still catches any real bug (those are
+// 1e-2 or worse).
 constexpr double kTol = 1e-4;
+constexpr std::int32_t kImEnd = 248046;  // <|im_end|>
+
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && std::string(v) == "1";
+}
 
 struct Model {
     ModelConfig cfg;
@@ -43,7 +57,7 @@ struct Model {
     ModelWeights w;
 };
 
-// Loaded once per test process (~3 GB fp32). nullptr with `why` set if unavailable.
+// Loaded once per test process (~3 GB fp32). nullptr with `why` set if it fails.
 const Model* model(std::string& why) {
     static std::unique_ptr<Model> m;
     static std::string error;
@@ -81,23 +95,29 @@ Stat compare(ConstTensorView got, const Tensor& want) {
     EXPECT_EQ(got.numel(), want.numel());
     Stat s;
     double scale = 0.0;
-    for (std::int64_t i = 0; i < want.numel(); ++i) {
-        const double g = got.data()[i];
-        const double w = want.data()[i];
-        const double e = std::fabs(g - w);
+    const std::int64_t n = std::min(got.numel(), want.numel());
+    for (std::int64_t i = 0; i < n; ++i) {
+        const double e =
+            std::fabs(static_cast<double>(got.data()[i]) - static_cast<double>(want.data()[i]));
         s.max_abs = std::isnan(e) ? INFINITY : std::max(s.max_abs, e);
-        scale = std::max(scale, std::fabs(w));
+        scale = std::max(scale, std::fabs(static_cast<double>(want.data()[i])));
     }
     s.rel = s.max_abs / (scale > 0 ? scale : 1.0);
     return s;
 }
 
-class Harness {
+// One prompt's golden directory: loads arrays, records stages, stops at the first failure.
+class Golden {
   public:
-    explicit Harness(std::string dir) : dir_(std::move(dir)) {}
+    explicit Golden(std::string name) : dir_(test::golden_dir() + "/" + std::move(name)) {}
 
-    Tensor golden(const std::string& name) {
-        Result<Tensor> t = load_npy_f32(dir_ + "/" + name + ".npy");
+    const std::string& dir() const { return dir_; }
+    bool has(const std::string& key) const {
+        return std::filesystem::exists(dir_ + "/" + key + ".npy");
+    }
+
+    Tensor load(const std::string& key) {
+        Result<Tensor> t = load_npy_f32(dir_ + "/" + key + ".npy");
         if (!t) {
             ADD_FAILURE() << t.error();
             return Tensor({1});
@@ -105,132 +125,261 @@ class Harness {
         return std::move(t).value();
     }
 
-    // Record a stage. Returns false (and stops the run) at the first one out of tolerance.
+    std::vector<std::int32_t> ids(const std::string& key) {
+        Result<std::vector<std::int32_t>> v = load_npy_i32(dir_ + "/" + key + ".npy");
+        EXPECT_TRUE(v.ok()) << (v.ok() ? "" : v.error());
+        return v.ok() ? std::move(v).value() : std::vector<std::int32_t>{};
+    }
+
+    // Record a stage; false at the first one out of tolerance (reported with the log so far).
     bool check(const std::string& stage, ConstTensorView got, const Tensor& want) {
+        if (failed_) return false;
         const Stat s = compare(got, want);
         worst_ = std::max(worst_, s.rel);
         char line[160];
-        std::snprintf(line, sizeof(line), "  %-26s max|err| %.3e  rel %.2e", stage.c_str(),
+        std::snprintf(line, sizeof(line), "  %-24s max|err| %.3e  rel %.2e\n", stage.c_str(),
                       s.max_abs, s.rel);
         log_ += line;
-        log_ += '\n';
         if (!(s.rel <= kTol)) {
             ADD_FAILURE() << "first divergence: " << stage << " (rel " << s.rel << " > " << kTol
                           << ")\n"
                           << log_;
+            failed_ = true;
             return false;
         }
         return true;
     }
 
     double worst() const { return worst_; }
+    bool failed() const { return failed_; }
 
   private:
     std::string dir_;
     std::string log_;
     double worst_ = 0.0;
+    bool failed_ = false;
 };
 
-void run_prompt(const std::string& name) {
+// Common setup: skip without files, load the model.
+const Model* setup(const std::string& name) {
     const std::string gdir = test::golden_dir() + "/" + name;
-    BIBBITY_SKIP_UNLESS_EXISTS(gdir + "/manifest.json");
-    BIBBITY_SKIP_UNLESS_EXISTS(test::model_dir() + "/config.json");
+    if (!std::filesystem::exists(gdir + "/manifest.json") ||
+        !std::filesystem::exists(test::model_dir() + "/config.json")) {
+        return nullptr;
+    }
     std::string why;
     const Model* m = model(why);
-    ASSERT_NE(m, nullptr) << "model failed to load: " << why;
-    const ModelConfig& c = m->cfg;
-    Harness H(gdir);
+    EXPECT_NE(m, nullptr) << "model failed to load: " << why;
+    return m;
+}
 
-    Result<std::vector<std::int32_t>> ids = load_npy_i32(gdir + "/tokens.npy");
-    ASSERT_TRUE(ids.ok()) << ids.error();
-    const auto T = static_cast<std::int64_t>(ids.value().size());
+#define BIBBITY_GOLDEN_SETUP(name, m)                                                 \
+    BIBBITY_SKIP_UNLESS_EXISTS(test::golden_dir() + "/" + (name) + "/manifest.json"); \
+    BIBBITY_SKIP_UNLESS_EXISTS(test::model_dir() + "/config.json");                   \
+    const Model* m = setup(name);                                                     \
+    ASSERT_NE(m, nullptr)
+
+std::int64_t argmax_of(const Tensor& t) {
+    return std::max_element(t.data(), t.data() + t.numel()) - t.data();
+}
+
+// ---------------------------------------------------------------------------
+// Layers: each stage in isolation, golden input in, golden output compared.
+// ---------------------------------------------------------------------------
+
+void layers_test(const std::string& name) {
+    BIBBITY_GOLDEN_SETUP(name, m);
+    const ModelConfig& c = m->cfg;
+    Golden G(name);
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const auto T = static_cast<std::int64_t>(ids.size());
     std::vector<std::int64_t> positions(static_cast<std::size_t>(T));
     std::iota(positions.begin(), positions.end(), 0);
 
-    // Embedding: a row copy, so it must match bit for bit.
     Tensor x({T, c.hidden});
-    ops::embedding(m->w.embed.view(), ids.value(), x.view());
-    {
-        const Tensor want = H.golden("embed");
-        const Stat s = compare(x.view(), want);
-        ASSERT_EQ(s.max_abs, 0.0) << "embedding must be exact";
-    }
+    ops::embedding(m->w.embed.view(), ids, x.view());
+    ASSERT_EQ(compare(x.view(), G.load("embed")).max_abs, 0.0) << "embedding must be exact";
 
     Tensor out({T, c.hidden});
+    int checked = 0;
     for (std::int64_t l = 0; l < c.n_layers(); ++l) {
-        const LayerWeights& lw = m->w.layers[static_cast<std::size_t>(l)];
         char tag[16];
         std::snprintf(tag, sizeof(tag), "layer_%02lld", static_cast<long long>(l));
         const std::string p = tag;
-        const Tensor in = H.golden(p + ".in");
-        const Tensor mixer_in = H.golden(p + ".mixer_in");
-        const Tensor mixer = H.golden(p + ".mixer");
-        const Tensor mlp_in = H.golden(p + ".mlp_in");
+        if (!G.has(p + ".in")) continue;  // long prompts dump only some layers
+        const LayerWeights& lw = m->w.layers[static_cast<std::size_t>(l)];
+        const Tensor in = G.load(p + ".in");
+        const Tensor mixer_in = G.load(p + ".mixer_in");
+        const Tensor mixer = G.load(p + ".mixer");
+        const Tensor mlp_in = G.load(p + ".mlp_in");
 
         ops::rmsnorm_1p(in.view(), lw.input_norm.view(), c.rms_eps, out.view());
-        if (!H.check(p + ".input_norm", out.view(), mixer_in)) return;
+        if (!G.check(p + ".input_norm", out.view(), mixer_in)) return;
 
         if (lw.type == LayerType::Attention) {
             layers::attention_prefill(lw.attn, c, mixer_in.view(), positions, out.view());
-            if (!H.check(p + ".attention", out.view(), mixer)) return;
+            if (!G.check(p + ".attention", out.view(), mixer)) return;
+        } else {
+            DeltaNetState st{Tensor::zeros({c.conv_kernel - 1, c.lin_qkv_dim()}),
+                             Tensor::zeros({c.lin_v_heads, c.lin_k_dim, c.lin_v_dim})};
+            layers::deltanet_forward(lw.delta, c, mixer_in.view(), st, out.view());
+            if (!G.check(p + ".deltanet", out.view(), mixer)) return;
         }
 
-        // Residual after the mixer, then the post-attention norm.
         Tensor h({T, c.hidden});
         ops::add(in.view(), mixer.view(), h.view());
         ops::rmsnorm_1p(h.view(), lw.post_norm.view(), c.rms_eps, out.view());
-        if (!H.check(p + ".post_norm", out.view(), mlp_in)) return;
+        if (!G.check(p + ".post_norm", out.view(), mlp_in)) return;
 
         layers::ffn(lw.mlp, mlp_in.view(), out.view());
-        if (!H.check(p + ".ffn", out.view(), H.golden(p + ".mlp"))) return;
+        if (!G.check(p + ".ffn", out.view(), G.load(p + ".mlp"))) return;
+        ++checked;
     }
-
-    // Final norm on the last layer's output, then logits for the last position (tied).
-    const std::string last = "layer_" + std::to_string(c.n_layers() - 1);
-    Tensor h({T, c.hidden});
-    ops::add(H.golden(last + ".in").view(), H.golden(last + ".mixer").view(), h.view());
-    ops::add(h.view(), H.golden(last + ".mlp").view(), h.view());
-    ops::rmsnorm_1p(h.view(), m->w.final_norm.view(), c.rms_eps, out.view());
-    const Tensor final_norm = H.golden("final_norm");
-    if (!H.check("final_norm", out.view(), final_norm)) return;
-
-    Tensor logits({c.vocab});
-    ops::matvec(m->w.embed.view(), final_norm.view().row(T - 1), logits.view());
-    const Tensor want_logits = H.golden("logits");
-    if (!H.check("logits", logits.view(), want_logits)) return;
-
-    // Same next token as HF.
-    const float* g = logits.data();
-    const float* w = want_logits.data();
-    std::int64_t top_g = 0;
-    std::int64_t top_w = 0;
-    for (std::int64_t i = 1; i < c.vocab; ++i) {
-        top_g = g[i] > g[top_g] ? i : top_g;
-        top_w = w[i] > w[top_w] ? i : top_w;
-    }
-    EXPECT_EQ(top_g, top_w) << "next token differs from HF";
     std::printf(
-        "[golden] %s: %lld tokens, every stage within %.0e (worst rel %.2e), next token %lld\n",
-        name.c_str(), static_cast<long long>(T), kTol, H.worst(), static_cast<long long>(top_g));
+        "[golden layers] %s: %lld tokens, %d layers, every stage within %.0e (worst rel %.2e)\n",
+        name.c_str(), static_cast<long long>(T), checked, kTol, G.worst());
 }
 
-bool all_prompts() {
-    const char* env = std::getenv("BIBBITY_GOLDEN_ALL");
-    return env != nullptr && std::string(env) == "1";
+// ---------------------------------------------------------------------------
+// E2E: the real forward pass, then greedy decoding from the same state.
+// ---------------------------------------------------------------------------
+
+// Max error of final_norm by token position, in 8 buckets: does error grow along the
+// sequence (the DeltaNet state carries it forward)? M4 prove-it.
+void print_error_by_position(ConstTensorView got, const Tensor& want, std::int64_t hidden) {
+    const std::int64_t T = want.numel() / hidden;
+    const std::int64_t buckets = std::min<std::int64_t>(8, T);
+    std::printf("  final_norm max|err| by position:");
+    for (std::int64_t b = 0; b < buckets; ++b) {
+        const std::int64_t t0 = b * T / buckets;
+        const std::int64_t t1 = (b + 1) * T / buckets;
+        double e = 0.0;
+        for (std::int64_t i = t0 * hidden; i < t1 * hidden; ++i) {
+            e = std::max(e, std::fabs(static_cast<double>(got.data()[i]) - want.data()[i]));
+        }
+        std::printf(" [%lld-%lld) %.1e", static_cast<long long>(t0), static_cast<long long>(t1), e);
+    }
+    std::printf("\n");
 }
 
-TEST(Golden, ShortChat) {
-    run_prompt("short_chat");
+void e2e_test(const std::string& name) {
+    BIBBITY_GOLDEN_SETUP(name, m);
+    const ModelConfig& c = m->cfg;
+    Golden G(name);
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const std::vector<std::int32_t> want_greedy = G.ids("greedy");
+    const auto T = static_cast<std::int64_t>(ids.size());
+
+    // Prefill, checking every intermediate the dump has against our own chained values.
+    ModelState state = make_state(c, T + static_cast<std::int64_t>(want_greedy.size()));
+    Tensor logits({c.vocab});
+    forward(m->w, c, ids, state, logits.view(), [&](std::string_view key, ConstTensorView v) {
+        const std::string k(key);
+        if (!G.has(k)) return;
+        const Tensor want = G.load(k);
+        G.check(k, v, want);
+        if (k == "final_norm") print_error_by_position(v, want, c.hidden);
+    });
+    ASSERT_FALSE(G.failed());
+    const Tensor want_logits = G.load("logits");
+    G.check("logits", logits.view(), want_logits);
+    ASSERT_EQ(argmax(logits.view()), argmax_of(want_logits)) << "next token differs from HF";
+
+    // Greedy: decode one token at a time from the prefill's state. HF's dump keeps going
+    // after <|im_end|>; compare up to and including the first one.
+    std::vector<std::int32_t> got;
+    const auto end = std::find(want_greedy.begin(), want_greedy.end(), kImEnd);
+    const auto n_want = static_cast<std::int64_t>(
+        end == want_greedy.end() ? want_greedy.size() : (end - want_greedy.begin()) + 1);
+    while (static_cast<std::int64_t>(got.size()) < n_want) {
+        got.push_back(argmax(logits.view()));
+        if (static_cast<std::int64_t>(got.size()) == n_want) break;
+        const std::int32_t one[] = {got.back()};
+        forward(m->w, c, one, state, logits.view());
+    }
+    const std::vector<std::int32_t> want(want_greedy.begin(), want_greedy.begin() + n_want);
+    EXPECT_EQ(got, want) << "greedy tokens differ from HF";
+    std::printf("[golden e2e] %s: %lld tokens, chained worst rel %.2e, greedy %zu tokens %s\n",
+                name.c_str(), static_cast<long long>(T), G.worst(), got.size(),
+                got == want ? "identical to HF" : "DIFFER");
 }
 
-TEST(Golden, Code) {
-    if (!all_prompts()) GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
-    run_prompt("code");
+// Prefill of n tokens vs prefill of n-k then k single-token decodes: the same math in the
+// same order (masked scores are exact zeros), so the logits must be equal bit for bit.
+TEST(E2E, PrefillThenDecodeEqualsRecompute) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    Golden G("short_chat");
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const std::size_t n = ids.size();
+    const std::size_t k = 3;
+
+    ModelState full = make_state(c, static_cast<std::int64_t>(n));
+    Tensor a({c.vocab});
+    forward(m->w, c, ids, full, a.view());
+
+    ModelState inc = make_state(c, static_cast<std::int64_t>(n));
+    Tensor b({c.vocab});
+    forward(m->w, c, std::span(ids).first(n - k), inc, b.view());
+    for (std::size_t i = n - k; i < n; ++i) {
+        forward(m->w, c, std::span(ids).subspan(i, 1), inc, b.view());
+    }
+    EXPECT_EQ(inc.pos, full.pos);
+    for (std::int64_t i = 0; i < c.vocab; ++i) {
+        ASSERT_EQ(a.data()[i], b.data()[i]) << "logit " << i;
+    }
 }
 
-TEST(Golden, LongContext) {
-    if (!all_prompts()) GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
-    run_prompt("long_context");
+TEST(Layers, ShortChat) {
+    layers_test("short_chat");
+}
+
+TEST(Layers, Code) {
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
+    layers_test("code");
+}
+
+TEST(Layers, LongContext) {
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
+    layers_test("long_context");
+}
+
+TEST(Layers, Long4k) {
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
+    layers_test("long_4k");
+}
+
+TEST(E2E, ShortChat) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    e2e_test("short_chat");
+}
+
+TEST(E2E, Code) {
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
+    e2e_test("code");
+}
+
+TEST(E2E, LongContext) {
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
+    e2e_test("long_context");
+}
+
+TEST(E2E, Long4k) {
+    if (!env_on("BIBBITY_GOLDEN_4K"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_4K=1 (~15 min with naive kernels)";
+    e2e_test("long_4k");
 }
 
 }  // namespace

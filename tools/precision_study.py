@@ -9,6 +9,8 @@ Part ops   Our NumPy reference in float64 is the "true" answer. Run it fully in 
            float64 with just one op group in float32: which ops cost the most accuracy.
 Part rope  float64 vs float32 RoPE angles (how HF computes them) against the HF golden logits:
            does the angle precision matter at the positions we test?
+Part state The DeltaNet state stored in bf16 instead of fp32 (half the per-token state traffic):
+           how far do the logits drift, and does the error grow with position? (M4 prove-it)
 
 Prints markdown tables, ready for temp_docs/logs.md.
 """
@@ -119,10 +121,32 @@ def part_rope(model_dir: Path) -> None:
         print(f"| {name} | {len(ids)} | {row[0]:.2e} | {row[1]:.2e} |")
 
 
+def part_state(model_dir: Path, names: list[str]) -> None:
+    cfg = ref.Config.load(model_dir)
+    w = ref.Weights(model_dir)
+    print("\n### DeltaNet state in bf16 vs fp32 (both runs float32 otherwise)\n")
+    print("| prompt | tokens | last-logit max abs diff | KL(fp32‖bf16) nats | top-1 same | final_norm max err by position (8 buckets) |")
+    print("| --- | --- | --- | --- | --- | --- |")
+    for name in names:
+        ids = tokens(name)
+        runs = []
+        for bf16 in (False, True):
+            p = ref.Precision.uniform(np.float32)
+            p.state_bf16 = bf16
+            logits, saved = ref.forward(w, cfg, ids, p)
+            runs.append((logits.astype(np.float64), saved["final_norm"].astype(np.float64)))
+        (l32, h32), (l16, h16) = runs
+        T = len(ids)
+        per_pos = np.abs(h16 - h32).max(-1)
+        buckets = " ".join(f"{per_pos[b * T // 8:(b + 1) * T // 8].max():.1e}" for b in range(8))
+        print(f"| {name} | {T} | {np.abs(l16 - l32).max():.3f} | {kl(l32, l16):.2e} | "
+              f"{'yes' if np.argmax(l16) == np.argmax(l32) else 'NO'} | {buckets} |")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model_dir", type=Path)
-    ap.add_argument("--part", choices=["bf16", "ops", "rope", "all"], default="all")
+    ap.add_argument("--part", choices=["bf16", "ops", "rope", "state", "all"], default="all")
     ap.add_argument("--greedy", type=int, default=32)
     ap.add_argument("--ops-prompts", nargs="+", default=PROMPT_NAMES)
     args = ap.parse_args()
@@ -132,6 +156,8 @@ def main() -> None:
         part_ops(args.model_dir, args.ops_prompts)
     if args.part in ("rope", "all"):
         part_rope(args.model_dir)
+    if args.part in ("state", "all"):
+        part_state(args.model_dir, ["short_chat", "long_context", "long_4k"])
 
 
 if __name__ == "__main__":

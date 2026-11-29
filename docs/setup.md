@@ -25,7 +25,15 @@ scripts/check_all.sh                 # everything: debug, tsan, release with all
 ./build/release/bibbity load models/Qwen3.5-0.8B [--willneed]   # load timing and page faults
 ```
 
-- **Golden tests** (`tests/golden/`) need `models/` and `golden/`. Without them they skip, so a clean clone stays green; `BIBBITY_REQUIRE_GOLDEN=1` turns a skip into a failure. By default only the 24-token prompt runs (44 s under ASan); `BIBBITY_GOLDEN_ALL=1` adds the 36- and 634-token prompts (the long one takes ~80 s in release with the naive kernels). `BIBBITY_MODEL_DIR` overrides the model path.
+Generate text (tokenization stays in Python in v1):
+
+```bash
+uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B tools/prompts/short_chat.txt > /tmp/ids.txt
+./build/release/bibbity generate models/Qwen3.5-0.8B /tmp/ids.txt 32
+uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --decode <ids printed above>
+```
+
+- **Golden tests** (`tests/golden/`) need `models/` and `golden/`. Without them they skip, so a clean clone stays green; `BIBBITY_REQUIRE_GOLDEN=1` turns a skip into a failure. `Layers.*` checks each stage with golden inputs; `E2E.*` runs the real forward pass plus greedy decoding. By default: `Layers.ShortChat` everywhere, and `E2E.ShortChat` in optimized builds. `BIBBITY_GOLDEN_ALL=1` adds code, long_context and the 4K prompt's layers (~8 min in release with naive kernels). `BIBBITY_GOLDEN_4K=1` adds the 4K end-to-end run (~15 min). `BIBBITY_MODEL_DIR` overrides the model path.
 
 - Tests: any `tests/**/*_test.cpp` is compiled into `bibbity_tests` and discovered by ctest. `BIBBITY_SOURCE_DIR` is defined for locating `golden/` and fixtures.
 - Exception: `tests/allocation/` builds its own binary, `bibbity_alloc_tests`. It replaces the global `operator new` to count allocations, which would take over from ASan's in the main binary.
@@ -55,10 +63,10 @@ uv run --project tools python tools/precision_study.py models/Qwen3.5-0.8B      
 - `tools/reference.py` is the whole text model in NumPy: weights read straight from safetensors (bf16 → fp32 by bit shift), DeltaNet in recurrent form. It compares every intermediate with `golden/`, and `--dtype float64` gives a near-exact answer for error studies.
 
 - The reference always runs on CPU in fp32 (never MPS), single-threaded, eager attention, so dumps are reproducible.
-- Golden prompts live in `tools/prompts/*.txt` (short chat, code, and a ~650-token long prompt). Chat template with `enable_thinking=False` (CR-5).
+- Golden prompts live in `tools/prompts/*.txt`: short chat, code, a ~650-token prompt, and `long_4k` (3932 tokens; only layers 0, 3, 12 and 23 are dumped for prompts over 2048 tokens). Chat template with `enable_thinking=False` (CR-5).
 - Note: for multi-token inputs HF runs DeltaNet in its *chunked* form; the engine's M4 version is recurrent. Expect fp32-level differences, not bitwise equality.
 - Logits are saved for the last position only by default; `--all-logits` saves every position (~1 MB per token, so ~630 MB for the long prompt).
-- Current dumps: `golden/{short_chat,code,long_context}` = 24 / 36 / 634 tokens, 335 MB total, about 25 s to generate.
+- Current dumps: `golden/{short_chat,code,long_context,long_4k}` = 24 / 36 / 634 / 3932 tokens, about 675 MB total.
 - `models/` and `golden/` are gitignored.
 
 ## Measuring
