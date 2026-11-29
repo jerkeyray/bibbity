@@ -1,7 +1,11 @@
 // bibbity command-line entry point (FR-23). Grows a subcommand per milestone.
 //
-//   bibbity load <model_dir> [--willneed]          time the load, count page faults (M3)
-//   bibbity generate <model_dir> <ids_file> [n]    greedy-generate n tokens (default 32)
+//   bibbity load <model_dir> [--willneed]              time the load, count page faults (M3)
+//   bibbity generate <model_dir> <ids_file> [n] [--trace]
+//                                                      greedy-generate n tokens (default 32);
+//                                                      --trace: per-op table for the decode steps
+//   bibbity bench-decode <model_dir> [ctx ...]         decode tok/s at each context length (M5)
+//   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes (M5)
 //
 // Tokenization stays in Python in v1 (FR-7):
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B prompt.txt > ids.txt
@@ -10,27 +14,35 @@
 
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "counting/alloc_counter.h"
 #include "loader/config.h"
 #include "loader/safetensors.h"
 #include "model/forward.h"
 #include "model/weights.h"
+#include "runtime/trace.h"
 #include "state/state.h"
 
 namespace {
 
+using namespace bibbity;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
+
+// <|im_end|>: the chat template's end of turn (config.json's eos_token_id is the pad token).
+constexpr std::int32_t kImEnd = 248046;
 
 struct Faults {
     long minor;  // page was in RAM (page cache), only the mapping was missing
@@ -43,17 +55,39 @@ Faults faults_now() {
     return {ru.ru_minflt, ru.ru_majflt};
 }
 
+struct Loaded {
+    ModelConfig cfg;
+    Safetensors st;
+    ModelWeights w;
+};
+
+// Config + checkpoint + fp32 weights, or nullptr after printing the error.
+std::unique_ptr<Loaded> load_model(const std::string& dir, bool willneed) {
+    Result<ModelConfig> cfg = load_config(dir);
+    Result<std::string> path = cfg ? find_checkpoint(dir) : Result<std::string>(Error{cfg.error()});
+    Result<Safetensors> st =
+        path ? Safetensors::open(path.value()) : Result<Safetensors>(Error{path.error()});
+    if (!st) {
+        std::fprintf(stderr, "error: %s\n", st.error().c_str());
+        return nullptr;
+    }
+    if (willneed) {
+        st.value().file().advise_willneed();  // 2x faster cold (M3), small cost warm
+    }
+    Result<ModelWeights> w = load_weights(st.value(), cfg.value());
+    if (!w) {
+        std::fprintf(stderr, "error: %s\n", w.error().c_str());
+        return nullptr;
+    }
+    return std::make_unique<Loaded>(
+        Loaded{std::move(cfg).value(), std::move(st).value(), std::move(w).value()});
+}
+
 int cmd_load(const std::string& dir, bool willneed) {
-    using namespace bibbity;
     const Faults f0 = faults_now();
     const auto t0 = Clock::now();
-
     Result<ModelConfig> cfg = load_config(dir);
-    if (!cfg) {
-        std::fprintf(stderr, "error: %s\n", cfg.error().c_str());
-        return 1;
-    }
-    Result<std::string> path = find_checkpoint(dir);
+    Result<std::string> path = cfg ? find_checkpoint(dir) : Result<std::string>(Error{cfg.error()});
     if (!path) {
         std::fprintf(stderr, "error: %s\n", path.error().c_str());
         return 1;
@@ -69,7 +103,6 @@ int cmd_load(const std::string& dir, bool willneed) {
     }
     const double open_ms = ms_since(t_open);
     const Faults f1 = faults_now();
-
     const auto t_conv = Clock::now();
     Result<ModelWeights> w = load_weights(st.value(), cfg.value());
     if (!w) {
@@ -79,7 +112,6 @@ int cmd_load(const std::string& dir, bool willneed) {
     const double conv_ms = ms_since(t_conv);
     const double total_ms = ms_since(t0);
     const Faults f2 = faults_now();
-
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
     const double rss_gb = static_cast<double>(ru.ru_maxrss) / 1e9;  // macOS reports bytes
@@ -96,11 +128,30 @@ int cmd_load(const std::string& dir, bool willneed) {
     return 0;
 }
 
-// <|im_end|>: the chat template's end of turn (config.json's eos_token_id is the pad token).
-constexpr std::int32_t kImEnd = 248046;
+void print_trace(std::int64_t steps) {
+    std::vector<TraceEntry> e = trace().entries();
+    std::sort(e.begin(), e.end(),
+              [](const TraceEntry& a, const TraceEntry& b) { return a.ns > b.ns; });
+    std::int64_t total_ns = 0;
+    for (const TraceEntry& x : e) total_ns += x.ns;
+    std::fprintf(stderr, "\nper-op trace, %lld decode steps (sorted by time)\n",
+                 static_cast<long long>(steps));
+    std::fprintf(stderr, "  %-16s %7s %10s %7s %10s %9s %7s\n", "op", "calls", "ms/token", "share",
+                 "MB/token", "GB/s", "allocs");
+    for (const TraceEntry& x : e) {
+        const double ms = static_cast<double>(x.ns) / 1e6 / static_cast<double>(steps);
+        const double mb = static_cast<double>(x.bytes) / 1e6 / static_cast<double>(steps);
+        std::fprintf(stderr, "  %-16.*s %7lld %10.2f %6.1f%% %10.1f %9.2f %7lld\n",
+                     static_cast<int>(x.name.size()), x.name.data(),
+                     static_cast<long long>(x.calls), ms,
+                     100.0 * static_cast<double>(x.ns) / static_cast<double>(total_ns), mb,
+                     x.ns > 0 ? static_cast<double>(x.bytes) / static_cast<double>(x.ns) : 0.0,
+                     static_cast<long long>(x.allocs));
+    }
+}
 
-int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64_t max_new) {
-    using namespace bibbity;
+int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64_t max_new,
+                 bool with_trace) {
     std::vector<std::int32_t> prompt;
     {
         std::ifstream f(ids_path);
@@ -109,87 +160,180 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
             return 1;
         }
         long long id = 0;
-        while (f >> id) {
-            prompt.push_back(static_cast<std::int32_t>(id));
-        }
+        while (f >> id) prompt.push_back(static_cast<std::int32_t>(id));
     }
     if (prompt.empty()) {
         std::fprintf(stderr, "error: no token ids in %s\n", ids_path.c_str());
         return 1;
     }
-    Result<ModelConfig> cfg = load_config(dir);
-    Result<std::string> path = cfg ? find_checkpoint(dir) : Result<std::string>(Error{cfg.error()});
-    Result<Safetensors> st =
-        path ? Safetensors::open(path.value()) : Result<Safetensors>(Error{path.error()});
-    if (!st) {
-        std::fprintf(stderr, "error: %s\n", st.error().c_str());
-        return 1;
-    }
-    st.value().file().advise_willneed();  // 2x faster when cold (M3), small cost when warm
-    Result<ModelWeights> w = load_weights(st.value(), cfg.value());
-    if (!w) {
-        std::fprintf(stderr, "error: %s\n", w.error().c_str());
-        return 1;
-    }
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    const ModelConfig& c = m->cfg;
     for (std::int32_t id : prompt) {
-        if (id < 0 || id >= cfg.value().vocab) {
+        if (id < 0 || id >= c.vocab) {
             std::fprintf(stderr, "error: token id %d out of range\n", id);
             return 1;
         }
     }
 
     // Prefill and decode timed separately (PR-2): they're different problems.
-    const ModelConfig& c = cfg.value();
     const std::int64_t ctx = static_cast<std::int64_t>(prompt.size()) + max_new;
     ModelState state = make_state(c, ctx);
     Workspace ws = make_workspace(c, kDefaultChunk, ctx);
     Tensor logits({c.vocab});
     const auto t0 = Clock::now();
-    forward(w.value(), c, prompt, state, ws, logits.view());
+    forward(m->w, c, prompt, state, ws, logits.view());
     const double prefill_ms = ms_since(t0);
+
     std::vector<std::int32_t> out;
+    out.reserve(static_cast<std::size_t>(max_new));
+    if (with_trace) {
+        g_alloc_counter = test::allocation_counter();
+        trace().clear();
+        trace().enable(true);  // the decode steps only
+    }
     const auto t1 = Clock::now();
     while (static_cast<std::int64_t>(out.size()) < max_new) {
         const std::int32_t next = argmax(logits.view());
         out.push_back(next);
         if (next == kImEnd || static_cast<std::int64_t>(out.size()) == max_new) break;
         const std::int32_t one[] = {next};
-        forward(w.value(), c, one, state, ws, logits.view());
+        forward(m->w, c, one, state, ws, logits.view());
     }
     const double decode_ms = ms_since(t1);
+    trace().enable(false);
 
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        std::printf("%s%d", i ? " " : "", out[i]);
-    }
+    for (std::size_t i = 0; i < out.size(); ++i) std::printf("%s%d", i ? " " : "", out[i]);
     std::printf("\n");
-    const double n_dec = out.size() > 1 ? static_cast<double>(out.size() - 1) : 1.0;
+    const auto steps = static_cast<std::int64_t>(out.size()) - 1;
     std::fprintf(
         stderr,
-        "prefill %zu tokens: %.1f ms (%.1f tok/s) | decode %zu tokens: %.1f ms (%.2f tok/s)\n",
+        "prefill %zu tokens: %.1f ms (%.1f tok/s) | decode %lld tokens: %.1f ms (%.2f tok/s)\n",
         prompt.size(), prefill_ms, static_cast<double>(prompt.size()) / (prefill_ms / 1e3),
-        out.size() - 1, decode_ms, n_dec / (decode_ms / 1e3));
+        static_cast<long long>(steps), decode_ms,
+        steps > 0 ? static_cast<double>(steps) / (decode_ms / 1e3) : 0.0);
+    if (with_trace && steps > 0) print_trace(steps);
     return 0;
+}
+
+std::vector<std::int64_t> parse_contexts(int argc, char** argv, int first,
+                                         std::vector<std::int64_t> fallback) {
+    std::vector<std::int64_t> v;
+    for (int i = first; i < argc; ++i) v.push_back(std::atoll(argv[i]));
+    return v.empty() ? fallback : v;
+}
+
+// Decode speed as the context grows. Timing doesn't depend on what's in the cache, only
+// on how much, so each run marks `ctx` positions as filled (zeros) instead of running a
+// prefill that would take minutes with naive kernels. The DeltaNet state is fixed size,
+// so only attention cost should grow.
+int cmd_bench_decode(const std::string& dir, const std::vector<std::int64_t>& contexts) {
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    const ModelConfig& c = m->cfg;
+    constexpr std::int64_t kSteps = 8;
+    Tensor logits({c.vocab});
+    std::printf("| context | decode ms/token (median of %lld) | tok/s | attention share |\n",
+                static_cast<long long>(kSteps));
+    std::printf("| --- | --- | --- | --- |\n");
+    for (std::int64_t ctx : contexts) {
+        ModelState state = make_state(c, ctx + kSteps);
+        for (KVCache& kv : state.kv) {
+            if (kv.k.empty()) continue;
+            std::fill_n(kv.k.data(), kv.k.numel(), 0.0f);
+            std::fill_n(kv.v.data(), kv.v.numel(), 0.0f);
+            kv.len = ctx;
+        }
+        state.pos = ctx;
+        Workspace ws = make_workspace(c, 1, ctx + kSteps);
+        std::vector<double> ms;
+        trace().clear();
+        trace().enable(true);
+        for (std::int64_t s = 0; s < kSteps; ++s) {
+            const std::int32_t tok[] = {760};
+            const auto t0 = Clock::now();
+            forward(m->w, c, tok, state, ws, logits.view());
+            ms.push_back(ms_since(t0));
+        }
+        trace().enable(false);
+        std::int64_t attend = 0;
+        std::int64_t total = 0;
+        for (const TraceEntry& e : trace().entries()) {
+            total += e.ns;
+            if (e.name == "attn.attend") attend = e.ns;
+        }
+        std::sort(ms.begin(), ms.end());
+        const double med = ms[ms.size() / 2];
+        std::printf("| %lld | %.1f | %.2f | %.1f%% |\n", static_cast<long long>(ctx), med,
+                    1e3 / med,
+                    100.0 * static_cast<double>(attend) /
+                        static_cast<double>(std::max<std::int64_t>(total, 1)));
+    }
+    return 0;
+}
+
+// What the state costs at each context length: the KV cache grows with it, the DeltaNet
+// state doesn't. Computed from real allocations (MR-3), fp32.
+int cmd_memory(const std::string& dir, const std::vector<std::int64_t>& contexts) {
+    Result<ModelConfig> cfg = load_config(dir);
+    if (!cfg) {
+        std::fprintf(stderr, "error: %s\n", cfg.error().c_str());
+        return 1;
+    }
+    std::printf(
+        "| context | KV cache (6 layers, fp32) | DeltaNet state (18 layers) | KV / DeltaNet |\n");
+    std::printf("| --- | --- | --- | --- |\n");
+    for (std::int64_t ctx : contexts) {
+        const ModelState s = make_state(cfg.value(), ctx);
+        const StateBytes b = state_bytes(s);
+        std::printf("| %lld | %.1f MiB | %.1f MiB | %.2fx |\n", static_cast<long long>(ctx),
+                    static_cast<double>(b.kv_allocated) / (1 << 20),
+                    static_cast<double>(b.deltanet) / (1 << 20),
+                    static_cast<double>(b.kv_allocated) / static_cast<double>(b.deltanet));
+    }
+    return 0;
+}
+
+int usage() {
+    std::fprintf(stderr,
+                 "usage:\n"
+                 "  bibbity load <model_dir> [--willneed]\n"
+                 "  bibbity generate <model_dir> <ids_file> [n] [--trace]\n"
+                 "  bibbity bench-decode <model_dir> [ctx ...]   (default 64 512 2048 8192)\n"
+                 "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n");
+    return 2;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 3 && std::strcmp(argv[1], "load") == 0) {
-        const bool willneed = argc >= 4 && std::strcmp(argv[3], "--willneed") == 0;
-        return cmd_load(argv[2], willneed);
+    if (argc < 3) return usage();
+    const std::string cmd = argv[1];
+    const std::string dir = argv[2];
+    if (cmd == "load") {
+        return cmd_load(dir, argc >= 4 && std::strcmp(argv[3], "--willneed") == 0);
     }
-    if (argc >= 4 && std::strcmp(argv[1], "generate") == 0) {
-        const std::int64_t n = argc >= 5 ? std::atoll(argv[4]) : 32;
+    if (cmd == "generate" && argc >= 4) {
+        std::int64_t n = 32;
+        bool with_trace = false;
+        for (int i = 4; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--trace") == 0) {
+                with_trace = true;
+            } else {
+                n = std::atoll(argv[i]);
+            }
+        }
         if (n <= 0) {
             std::fprintf(stderr, "error: n must be > 0\n");
             return 2;
         }
-        return cmd_generate(argv[2], argv[3], n);
+        return cmd_generate(dir, argv[3], n, with_trace);
     }
-    std::fprintf(
-        stderr,
-        "usage:\n"
-        "  bibbity load <model_dir> [--willneed]          time the load, count page faults\n"
-        "  bibbity generate <model_dir> <ids_file> [n]    greedy-generate n tokens (default 32)\n");
-    return 2;
+    if (cmd == "bench-decode") {
+        return cmd_bench_decode(dir, parse_contexts(argc, argv, 3, {64, 512, 2048, 8192}));
+    }
+    if (cmd == "memory") {
+        return cmd_memory(dir, parse_contexts(argc, argv, 3, {1024, 8192, 32768}));
+    }
+    return usage();
 }
