@@ -23,20 +23,22 @@ cmake --preset profile && cmake --build --preset profile   # release + -g for In
 scripts/leaks.sh                     # tests under `leaks --atExit` (release build, skips death tests: they hang under leaks)
 scripts/check_all.sh                 # everything: debug, tsan, release with all golden prompts, leaks (golden may not skip)
 ./build/release/bibbity load models/Qwen3.5-0.8B [--willneed]   # load timing and page faults
+./build/release/bibbity bench-decode models/Qwen3.5-0.8B 64 2048 32768   # decode tok/s vs context
+./build/release/bibbity memory models/Qwen3.5-0.8B                  # KV cache vs DeltaNet state bytes
 ```
 
 Generate text (tokenization stays in Python in v1):
 
 ```bash
 uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B tools/prompts/short_chat.txt > /tmp/ids.txt
-./build/release/bibbity generate models/Qwen3.5-0.8B /tmp/ids.txt 32
+./build/release/bibbity generate models/Qwen3.5-0.8B /tmp/ids.txt 32 [--trace]   # --trace: per-op time, bytes, GB/s, allocs
 uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --decode <ids printed above>
 ```
 
 - **Golden tests** (`tests/golden/`) need `models/` and `golden/`. Without them they skip, so a clean clone stays green; `BIBBITY_REQUIRE_GOLDEN=1` turns a skip into a failure. `Layers.*` checks each stage with golden inputs; `E2E.*` runs the real forward pass plus greedy decoding. By default: `Layers.ShortChat` everywhere, and `E2E.ShortChat` in optimized builds. `BIBBITY_GOLDEN_ALL=1` adds code, long_context and the 4K prompt's layers (~8 min in release with naive kernels). `BIBBITY_GOLDEN_4K=1` adds the 4K end-to-end run (~15 min). `BIBBITY_MODEL_DIR` overrides the model path.
 
 - Tests: any `tests/**/*_test.cpp` is compiled into `bibbity_tests` and discovered by ctest. `BIBBITY_SOURCE_DIR` is defined for locating `golden/` and fixtures.
-- Exception: `tests/allocation/` builds its own binary, `bibbity_alloc_tests`. It replaces the global `operator new` to count allocations, which would take over from ASan's in the main binary.
+- Exception: `tests/allocation/` builds its own binary, `bibbity_alloc_tests`, linked with `src/counting/` (a replaced global `operator new` that counts allocations; in the main test binary it would take over from ASan's). It proves moves don't allocate and a decode step allocates nothing. The CLI links `src/counting/` too, for `--trace`.
 - Benches: any `bench/**/*_bench.cpp` is compiled into `bibbity_bench`.
 - Engine: every `src/**/*.cpp` except `main.cpp` goes into `bibbity_core`; the `bibbity` CLI builds once `src/main.cpp` exists.
 - Vectorization remarks: `cmake --preset release -DBIBBITY_VEC_REPORT=ON`.
