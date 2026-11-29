@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -5,6 +6,7 @@
 #include "layers/layers.h"
 #include "ops/ops.h"
 #include "runtime/check.h"
+#include "runtime/trace.h"
 
 namespace bibbity::layers {
 
@@ -21,8 +23,10 @@ float dot(const float* a, const float* b, std::int64_t n) {
 }  // namespace
 
 void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTensorView x,
-                       std::span<const std::int64_t> positions, KVCache& cache, TensorView out) {
+                       std::span<const std::int64_t> positions, KVCache& cache, TensorView out,
+                       Arena& arena) {
     const std::int64_t T = x.shape(0);
+    const std::int64_t hidden = x.shape(1);
     const std::int64_t H = c.n_heads;      // 8 query heads
     const std::int64_t KV = c.n_kv_heads;  // 2 key/value heads
     const std::int64_t D = c.head_dim;     // 256
@@ -31,14 +35,22 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
     BIBBITY_CHECK(static_cast<std::int64_t>(positions.size()) == T,
                   "attention: one position per token");
     BIBBITY_CHECK(P + T <= cache.capacity(), "attention: KV cache full (raise max context)");
+    const Arena::Mark mark = arena.mark();
 
     // 1. Projections. q_proj gives, per head, D values of q followed by D values of the
     //    output gate: [T, H, 2D]. Not [all q | all gate] (a half/half split of 4096 would be
     //    wrong).
-    Tensor qg({T, H * 2 * D});
-    ops::matmul(x, w.q_proj.view(), qg.view());
-    Tensor q({T, H, D});
-    Tensor gate({T, H * D});
+    const TensorView qg = arena.alloc({T, H * 2 * D});
+    const TensorView k_new = arena.alloc({T, KV * D});
+    const TensorView v_new = arena.alloc({T, KV * D});
+    {
+        BIBBITY_TRACE("attn.qkv_proj", (H * 2 * D + 2 * KV * D) * hidden * 4);
+        ops::linear(x, w.q_proj.view(), qg);
+        ops::linear(x, w.k_proj.view(), k_new);
+        ops::linear(x, w.v_proj.view(), v_new);
+    }
+    const TensorView q = arena.alloc({T, H, D});
+    const TensorView gate = arena.alloc({T, H * D});
     for (std::int64_t t = 0; t < T; ++t) {
         for (std::int64_t h = 0; h < H; ++h) {
             const float* src = qg.data() + (t * H + h) * 2 * D;
@@ -49,19 +61,26 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
         }
     }
 
-    // 2. k and v of the new tokens go straight into the cache rows P..P+T-1.
-    //    Cache rows are [KV, D] per position, so T new rows form a contiguous [T, KV*D] block.
-    const TensorView k_new(cache.k.data() + P * KV * D, 2, {T, KV * D, 0, 0}, {KV * D, 1, 0, 0});
-    const TensorView v_new(cache.v.data() + P * KV * D, 2, {T, KV * D, 0, 0}, {KV * D, 1, 0, 0});
-    ops::matmul(x, w.k_proj.view(), k_new);
-    ops::matmul(x, w.v_proj.view(), v_new);
+    // 2. Per-head (1+w) RMSNorm on q and k (row op over head_dim), then partial RoPE.
     const TensorView k3(k_new.data(), 3, {T, KV, D, 0}, {KV * D, D, 1, 0});
+    {
+        BIBBITY_TRACE("attn.norm_rope", 2 * (T * H * D + T * KV * D) * 4);
+        ops::rmsnorm_1p(q, w.q_norm.view(), c.rms_eps, q);
+        ops::rmsnorm_1p(k3, w.k_norm.view(), c.rms_eps, k3);
+        ops::rope(q, positions, c.rotary_dim, c.rope_theta);
+        ops::rope(k3, positions, c.rotary_dim, c.rope_theta);
+    }
 
-    // 3. Per-head (1+w) RMSNorm on q and k (row op over head_dim), then partial RoPE.
-    ops::rmsnorm_1p(q.view(), w.q_norm.view(), c.rms_eps, q.view());
-    ops::rmsnorm_1p(k3, w.k_norm.view(), c.rms_eps, k3);
-    ops::rope(q.view(), positions, c.rotary_dim, c.rope_theta);
-    ops::rope(k3, positions, c.rotary_dim, c.rope_theta);
+    // 3. Append the new k and v to the paged cache: position P+t, KV head h goes to
+    //    cache.key(P+t, h), which the block table resolves.
+    for (std::int64_t t = 0; t < T; ++t) {
+        for (std::int64_t h = 0; h < KV; ++h) {
+            std::memcpy(cache.key(P + t, h), k_new.data() + (t * KV + h) * D,
+                        static_cast<std::size_t>(D) * sizeof(float));
+            std::memcpy(cache.value(P + t, h), v_new.data() + (t * KV + h) * D,
+                        static_cast<std::size_t>(D) * sizeof(float));
+        }
+    }
     cache.len = P + T;
 
     // 4. Causal attention, one query head at a time, so only one [T, P+T] score matrix is
@@ -69,46 +88,45 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
     const std::int64_t S = P + T;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-    Tensor scores({T, S});
-    Tensor o = Tensor::zeros({T, H * D});
-    const float* K = cache.k.data();
-    const float* V = cache.v.data();
-    for (std::int64_t h = 0; h < H; ++h) {
-        const std::int64_t kvh = h / group;
-        for (std::int64_t t = 0; t < T; ++t) {
-            const float* qt = q.data() + (t * H + h) * D;
-            float* row = scores.data() + t * S;
-            for (std::int64_t s = 0; s < S; ++s) {
-                // exp(-inf) = 0 in the softmax: masked positions get exactly zero weight,
-                // and the diagonal keeps every row finite.
-                row[s] = s <= P + t ? dot(qt, K + (s * KV + kvh) * D, D) * scale : kNegInf;
+    const TensorView scores = arena.alloc({T, S});
+    const TensorView o = arena.alloc({T, H * D});
+    std::fill_n(o.data(), o.numel(), 0.0f);
+    {
+        // Every cached k and v is read once per query head: 2 * S * KV * D floats, x group.
+        BIBBITY_TRACE("attn.attend", 2 * S * H * D * 4);
+        for (std::int64_t h = 0; h < H; ++h) {
+            const std::int64_t kvh = h / group;
+            for (std::int64_t t = 0; t < T; ++t) {
+                const float* qt = q.data() + (t * H + h) * D;
+                float* row = scores.data() + t * S;
+                for (std::int64_t s = 0; s < S; ++s) {
+                    // exp(-inf) = 0 in the softmax: masked positions get exactly zero weight,
+                    // and the diagonal keeps every row finite.
+                    row[s] = s <= P + t ? dot(qt, cache.key(s, kvh), D) * scale : kNegInf;
+                }
             }
-        }
-        ops::softmax(scores.view(), scores.view());
-        for (std::int64_t t = 0; t < T; ++t) {
-            const float* p = scores.data() + t * S;
-            float* ot = o.data() + t * H * D + h * D;
-            for (std::int64_t s = 0; s <= P + t; ++s) {
-                const float* vs = V + (s * KV + kvh) * D;
-                for (std::int64_t d = 0; d < D; ++d) {
-                    ot[d] += p[s] * vs[d];
+            ops::softmax(scores, scores);
+            for (std::int64_t t = 0; t < T; ++t) {
+                const float* p = scores.data() + t * S;
+                float* ot = o.data() + t * H * D + h * D;
+                for (std::int64_t s = 0; s <= P + t; ++s) {
+                    const float* vs = cache.value(s, kvh);
+                    for (std::int64_t d = 0; d < D; ++d) {
+                        ot[d] += p[s] * vs[d];
+                    }
                 }
             }
         }
     }
 
     // 5. Output gate, then o_proj.
-    ops::sigmoid(gate.view(), gate.view());
-    ops::mul(o.view(), gate.view(), o.view());
-    ops::matmul(o.view(), w.o_proj.view(), out);
-}
-
-void attention_prefill(const AttentionWeights& w, const ModelConfig& c, ConstTensorView x,
-                       std::span<const std::int64_t> positions, TensorView out) {
-    KVCache cache;
-    cache.k = Tensor({x.shape(0), c.n_kv_heads, c.head_dim});
-    cache.v = Tensor({x.shape(0), c.n_kv_heads, c.head_dim});
-    attention_forward(w, c, x, positions, cache, out);
+    {
+        BIBBITY_TRACE("attn.o_proj", hidden * H * D * 4);
+        ops::sigmoid(gate, gate);
+        ops::mul(o, gate, o);
+        ops::linear(o, w.o_proj.view(), out);
+    }
+    arena.release(mark);
 }
 
 }  // namespace bibbity::layers

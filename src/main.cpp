@@ -140,10 +140,12 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
 
     // Prefill and decode timed separately (PR-2): they're different problems.
     const ModelConfig& c = cfg.value();
-    ModelState state = make_state(c, static_cast<std::int64_t>(prompt.size()) + max_new);
+    const std::int64_t ctx = static_cast<std::int64_t>(prompt.size()) + max_new;
+    ModelState state = make_state(c, ctx);
+    Workspace ws = make_workspace(c, kDefaultChunk, ctx);
     Tensor logits({c.vocab});
     const auto t0 = Clock::now();
-    forward(w.value(), c, prompt, state, logits.view());
+    forward(w.value(), c, prompt, state, ws, logits.view());
     const double prefill_ms = ms_since(t0);
     std::vector<std::int32_t> out;
     const auto t1 = Clock::now();
@@ -152,7 +154,7 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
         out.push_back(next);
         if (next == kImEnd || static_cast<std::int64_t>(out.size()) == max_new) break;
         const std::int32_t one[] = {next};
-        forward(w.value(), c, one, state, logits.view());
+        forward(w.value(), c, one, state, ws, logits.view());
     }
     const double decode_ms = ms_since(t1);
 

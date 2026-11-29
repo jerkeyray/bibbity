@@ -33,6 +33,7 @@
 #include "model/forward.h"
 #include "model/weights.h"
 #include "ops/ops.h"
+#include "runtime/arena.h"
 #include "state/state.h"
 #include "test_paths.h"
 
@@ -201,6 +202,8 @@ void layers_test(const std::string& name) {
     ASSERT_EQ(compare(x.view(), G.load("embed")).max_abs, 0.0) << "embedding must be exact";
 
     Tensor out({T, c.hidden});
+    ModelState st = make_state(c, T);  // fresh caches and states, one per layer
+    Arena arena(layers::layer_arena_floats(c, T, T));
     int checked = 0;
     for (std::int64_t l = 0; l < c.n_layers(); ++l) {
         char tag[16];
@@ -217,12 +220,12 @@ void layers_test(const std::string& name) {
         if (!G.check(p + ".input_norm", out.view(), mixer_in)) return;
 
         if (lw.type == LayerType::Attention) {
-            layers::attention_prefill(lw.attn, c, mixer_in.view(), positions, out.view());
+            layers::attention_forward(lw.attn, c, mixer_in.view(), positions,
+                                      st.kv[static_cast<std::size_t>(l)], out.view(), arena);
             if (!G.check(p + ".attention", out.view(), mixer)) return;
         } else {
-            DeltaNetState st{Tensor::zeros({c.conv_kernel - 1, c.lin_qkv_dim()}),
-                             Tensor::zeros({c.lin_v_heads, c.lin_k_dim, c.lin_v_dim})};
-            layers::deltanet_forward(lw.delta, c, mixer_in.view(), st, out.view());
+            layers::deltanet_forward(lw.delta, c, mixer_in.view(),
+                                     st.delta[static_cast<std::size_t>(l)], out.view(), arena);
             if (!G.check(p + ".deltanet", out.view(), mixer)) return;
         }
 
@@ -231,7 +234,7 @@ void layers_test(const std::string& name) {
         ops::rmsnorm_1p(h.view(), lw.post_norm.view(), c.rms_eps, out.view());
         if (!G.check(p + ".post_norm", out.view(), mlp_in)) return;
 
-        layers::ffn(lw.mlp, mlp_in.view(), out.view());
+        layers::ffn(lw.mlp, mlp_in.view(), out.view(), arena);
         if (!G.check(p + ".ffn", out.view(), G.load(p + ".mlp"))) return;
         ++checked;
     }
@@ -271,9 +274,11 @@ void e2e_test(const std::string& name) {
     const auto T = static_cast<std::int64_t>(ids.size());
 
     // Prefill, checking every intermediate the dump has against our own chained values.
-    ModelState state = make_state(c, T + static_cast<std::int64_t>(want_greedy.size()));
+    const std::int64_t ctx = T + static_cast<std::int64_t>(want_greedy.size());
+    ModelState state = make_state(c, ctx);
+    Workspace ws = make_workspace(c, T, ctx);  // one chunk: the observer sees whole-prompt arrays
     Tensor logits({c.vocab});
-    forward(m->w, c, ids, state, logits.view(), [&](std::string_view key, ConstTensorView v) {
+    forward(m->w, c, ids, state, ws, logits.view(), [&](std::string_view key, ConstTensorView v) {
         const std::string k(key);
         if (!G.has(k)) return;
         const Tensor want = G.load(k);
@@ -295,7 +300,7 @@ void e2e_test(const std::string& name) {
         got.push_back(argmax(logits.view()));
         if (static_cast<std::int64_t>(got.size()) == n_want) break;
         const std::int32_t one[] = {got.back()};
-        forward(m->w, c, one, state, logits.view());
+        forward(m->w, c, one, state, ws, logits.view());
     }
     const std::vector<std::int32_t> want(want_greedy.begin(), want_greedy.begin() + n_want);
     EXPECT_EQ(got, want) << "greedy tokens differ from HF";
@@ -318,15 +323,17 @@ TEST(E2E, PrefillThenDecodeEqualsRecompute) {
     const std::size_t n = ids.size();
     const std::size_t k = 3;
 
-    ModelState full = make_state(c, static_cast<std::int64_t>(n));
+    const auto ctx = static_cast<std::int64_t>(n);
+    ModelState full = make_state(c, ctx);
+    Workspace ws = make_workspace(c, kDefaultChunk, ctx);
     Tensor a({c.vocab});
-    forward(m->w, c, ids, full, a.view());
+    forward(m->w, c, ids, full, ws, a.view());
 
-    ModelState inc = make_state(c, static_cast<std::int64_t>(n));
+    ModelState inc = make_state(c, ctx);
     Tensor b({c.vocab});
-    forward(m->w, c, std::span(ids).first(n - k), inc, b.view());
+    forward(m->w, c, std::span(ids).first(n - k), inc, ws, b.view());
     for (std::size_t i = n - k; i < n; ++i) {
-        forward(m->w, c, std::span(ids).subspan(i, 1), inc, b.view());
+        forward(m->w, c, std::span(ids).subspan(i, 1), inc, ws, b.view());
     }
     EXPECT_EQ(inc.pos, full.pos);
     for (std::int64_t i = 0; i < c.vocab; ++i) {

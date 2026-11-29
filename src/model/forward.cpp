@@ -1,12 +1,13 @@
 #include "model/forward.h"
 
+#include <algorithm>
 #include <cstdio>
-#include <numeric>
 #include <string>
 
 #include "layers/layers.h"
 #include "ops/ops.h"
 #include "runtime/check.h"
+#include "runtime/trace.h"
 
 namespace bibbity {
 
@@ -18,55 +19,109 @@ std::string layer_tag(std::int64_t l, const char* stage) {
     return buf;
 }
 
+// One chunk of at most ws.max_chunk tokens through every layer. Writes the final-norm
+// output of the chunk's last token into `last_normed` (owned by the caller), and releases
+// everything else it took from the arena.
+void forward_chunk(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
+                   ModelState& state, Workspace& ws, TensorView last_normed,
+                   const Observer& observe) {
+    const auto T = static_cast<std::int64_t>(ids.size());
+    Arena& arena = ws.arena;
+    const Arena::Mark mark = arena.mark();
+    // Building tag strings would allocate, so only when someone is watching.
+    auto see = [&](std::int64_t l, const char* stage, ConstTensorView v) {
+        if (observe) observe(l < 0 ? std::string(stage) : layer_tag(l, stage), v);
+    };
+
+    const std::span<const std::int64_t> positions(ws.positions.data(), static_cast<std::size_t>(T));
+    for (std::int64_t t = 0; t < T; ++t) {
+        ws.positions[static_cast<std::size_t>(t)] = state.pos + t;
+    }
+
+    const TensorView h = arena.alloc({T, c.hidden});  // the residual stream
+    const TensorView x = arena.alloc({T, c.hidden});  // normed input to a sublayer
+    const TensorView y = arena.alloc({T, c.hidden});  // sublayer output
+    {
+        BIBBITY_TRACE("embed", T * c.hidden * 4 * 2);
+        ops::embedding(w.embed.view(), ids, h);
+    }
+    see(-1, "embed", h);
+
+    for (std::int64_t l = 0; l < c.n_layers(); ++l) {
+        const auto li = static_cast<std::size_t>(l);
+        const LayerWeights& lw = w.layers[li];
+        see(l, "in", h);
+        {
+            BIBBITY_TRACE("norm", 3 * T * c.hidden * 4);
+            ops::rmsnorm_1p(h, lw.input_norm.view(), c.rms_eps, x);
+        }
+        see(l, "mixer_in", x);
+        if (lw.type == LayerType::Attention) {
+            layers::attention_forward(lw.attn, c, x, positions, state.kv[li], y, arena);
+        } else {
+            layers::deltanet_forward(lw.delta, c, x, state.delta[li], y, arena);
+        }
+        see(l, "mixer", y);
+        {
+            BIBBITY_TRACE("norm", 3 * T * c.hidden * 4);
+            ops::add(h, y, h);  // residual
+            ops::rmsnorm_1p(h, lw.post_norm.view(), c.rms_eps, x);
+        }
+        see(l, "mlp_in", x);
+        layers::ffn(lw.mlp, x, y, arena);
+        see(l, "mlp", y);
+        ops::add(h, y, h);  // residual
+    }
+    {
+        BIBBITY_TRACE("norm", 3 * T * c.hidden * 4);
+        ops::rmsnorm_1p(h, w.final_norm.view(), c.rms_eps, x);
+    }
+    see(-1, "final_norm", x);
+    std::copy_n(x.data() + (T - 1) * c.hidden, c.hidden, last_normed.data());
+    state.pos += T;
+    arena.release(mark);
+}
+
 }  // namespace
 
+Workspace make_workspace(const ModelConfig& c, std::int64_t max_chunk, std::int64_t max_context) {
+    BIBBITY_CHECK(max_chunk > 0 && max_context > 0, "make_workspace: sizes must be > 0");
+    Workspace ws;
+    ws.max_chunk = max_chunk;
+    ws.max_context = max_context;
+    ws.positions.assign(static_cast<std::size_t>(max_chunk), 0);
+    // h, x, y for a chunk, the final-norm row, plus the biggest layer's temporaries.
+    const std::int64_t floats = 3 * max_chunk * c.hidden + c.hidden + 8 * 32 +
+                                layers::layer_arena_floats(c, max_chunk, max_context);
+    ws.arena = Arena(floats);
+    return ws;
+}
+
 void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
-             ModelState& state, TensorView logits, const Observer& observe) {
+             ModelState& state, Workspace& ws, TensorView logits, const Observer& observe) {
     const auto T = static_cast<std::int64_t>(ids.size());
     BIBBITY_CHECK(T > 0, "forward: no tokens");
     BIBBITY_CHECK(logits.rank() == 1 && logits.shape(0) == c.vocab,
                   "forward: logits must be [vocab]");
-    auto see = [&](std::string_view name, ConstTensorView v) {
-        if (observe) observe(name, v);
-    };
+    BIBBITY_CHECK(state.pos + T <= ws.max_context, "forward: past the workspace's max context");
+    BIBBITY_CHECK(!observe || T <= ws.max_chunk,
+                  "forward: an observer needs the call to fit in one chunk");
 
-    std::vector<std::int64_t> positions(static_cast<std::size_t>(T));
-    std::iota(positions.begin(), positions.end(), state.pos);
-
-    Tensor h({T, c.hidden});  // the residual stream
-    ops::embedding(w.embed.view(), ids, h.view());
-    see("embed", h.view());
-
-    Tensor x({T, c.hidden});  // normed input to a sublayer
-    Tensor y({T, c.hidden});  // sublayer output
-    for (std::int64_t l = 0; l < c.n_layers(); ++l) {
-        const auto li = static_cast<std::size_t>(l);
-        const LayerWeights& lw = w.layers[li];
-        see(layer_tag(l, "in"), h.view());
-
-        ops::rmsnorm_1p(h.view(), lw.input_norm.view(), c.rms_eps, x.view());
-        see(layer_tag(l, "mixer_in"), x.view());
-        if (lw.type == LayerType::Attention) {
-            layers::attention_forward(lw.attn, c, x.view(), positions, state.kv[li], y.view());
-        } else {
-            layers::deltanet_forward(lw.delta, c, x.view(), state.delta[li], y.view());
-        }
-        see(layer_tag(l, "mixer"), y.view());
-        ops::add(h.view(), y.view(), h.view());  // residual
-
-        ops::rmsnorm_1p(h.view(), lw.post_norm.view(), c.rms_eps, x.view());
-        see(layer_tag(l, "mlp_in"), x.view());
-        layers::ffn(lw.mlp, x.view(), y.view());
-        see(layer_tag(l, "mlp"), y.view());
-        ops::add(h.view(), y.view(), h.view());  // residual
+    const Arena::Mark mark = ws.arena.mark();
+    const TensorView last = ws.arena.alloc({c.hidden});
+    for (std::int64_t start = 0; start < T; start += ws.max_chunk) {
+        const std::int64_t n = std::min(ws.max_chunk, T - start);
+        forward_chunk(w, c,
+                      ids.subspan(static_cast<std::size_t>(start), static_cast<std::size_t>(n)),
+                      state, ws, last, observe);
     }
-
-    ops::rmsnorm_1p(h.view(), w.final_norm.view(), c.rms_eps, x.view());
-    see("final_norm", x.view());
-    // Tied output layer: logits = embed · h_last. The embedding table is [vocab, hidden],
-    // already the [out, in] layout matvec wants.
-    ops::matvec(w.embed.view(), x.view().row(T - 1), logits);
-    state.pos += T;
+    {
+        // Tied output layer: logits = embed · h_last. The embedding table is [vocab, hidden],
+        // already the [out, in] layout matvec wants. A third of all decode bytes.
+        BIBBITY_TRACE("lm_head", c.vocab * c.hidden * 4);
+        ops::matvec(w.embed.view(), last, logits);
+    }
+    ws.arena.release(mark);
 }
 
 std::int32_t argmax(ConstTensorView logits) {
@@ -81,10 +136,13 @@ std::int32_t argmax(ConstTensorView logits) {
 std::vector<std::int32_t> generate_greedy(const ModelWeights& w, const ModelConfig& c,
                                           std::span<const std::int32_t> prompt,
                                           std::int64_t max_new, std::int32_t eos) {
-    ModelState state = make_state(c, static_cast<std::int64_t>(prompt.size()) + max_new);
+    const std::int64_t ctx = static_cast<std::int64_t>(prompt.size()) + max_new;
+    ModelState state = make_state(c, ctx);
+    Workspace ws = make_workspace(c, kDefaultChunk, ctx);
     Tensor logits({c.vocab});
     std::vector<std::int32_t> out;
-    forward(w, c, prompt, state, logits.view());  // prefill
+    out.reserve(static_cast<std::size_t>(max_new));
+    forward(w, c, prompt, state, ws, logits.view());  // prefill
     while (static_cast<std::int64_t>(out.size()) < max_new) {
         const std::int32_t next = argmax(logits.view());
         out.push_back(next);
@@ -92,7 +150,7 @@ std::vector<std::int32_t> generate_greedy(const ModelWeights& w, const ModelConf
             break;
         }
         const std::int32_t one[] = {next};
-        forward(w, c, one, state, logits.view());  // decode: one token, state carries over
+        forward(w, c, one, state, ws, logits.view());  // decode: one token, state carries over
     }
     return out;
 }
