@@ -341,6 +341,35 @@ TEST(E2E, PrefillThenDecodeEqualsRecompute) {
     }
 }
 
+// A prompt in 5-token chunks vs one chunk: the state carries between chunks exactly as
+// between decode steps, so the logits must be equal bit for bit.
+TEST(E2E, ChunkedPrefillEqualsOneChunk) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    Golden G("short_chat");
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const auto ctx = static_cast<std::int64_t>(ids.size());
+    Tensor a({c.vocab});
+    Tensor b({c.vocab});
+    {
+        ModelState st = make_state(c, ctx);
+        Workspace ws = make_workspace(c, ctx, ctx);
+        forward(m->w, c, ids, st, ws, a.view());
+    }
+    {
+        ModelState st = make_state(c, ctx);
+        Workspace ws = make_workspace(c, 5, ctx);  // 24 tokens = 5 + 5 + 5 + 5 + 4
+        forward(m->w, c, ids, st, ws, b.view());
+    }
+    for (std::int64_t i = 0; i < c.vocab; ++i) {
+        ASSERT_EQ(a.data()[i], b.data()[i]) << "logit " << i;
+    }
+}
+
 TEST(Layers, ShortChat) {
     layers_test("short_chat");
 }
