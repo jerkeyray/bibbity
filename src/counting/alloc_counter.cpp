@@ -1,5 +1,6 @@
-// Replaces the global operator new and delete for this test binary, so every heap
-// allocation goes through here and gets counted.
+// Replaces the global operator new and delete for the binary it's linked into (the CLI and
+// the allocation tests, never the library), so every heap allocation goes through here and
+// gets counted.
 //
 // C++ lets a program define these functions itself; the program's definitions then replace
 // the standard library's. There are many forms, and each one has to be replaced, or that
@@ -11,7 +12,7 @@
 //                               allocation counts as 0, so the tests would prove nothing.
 //   - every matching delete, including the sized ones the compiler may call.
 
-#include "alloc_counter.h"
+#include "counting/alloc_counter.h"
 
 #include <atomic>
 #include <cstddef>
@@ -60,6 +61,9 @@ std::int64_t allocations() {
 }
 std::int64_t deallocations() {
     return g_frees.load(std::memory_order_relaxed);
+}
+std::atomic<std::int64_t>* allocation_counter() {
+    return &g_allocs;
 }
 
 }  // namespace bibbity::test

@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "alloc_counter.h"
+#include "counting/alloc_counter.h"
 #include "runtime/tensor.h"
 
 namespace bibbity {

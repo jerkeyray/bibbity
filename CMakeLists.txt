@@ -76,6 +76,11 @@ endif()
 # ---------------------------------------------------------------------------
 file(GLOB_RECURSE BIBBITY_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/*.cpp)
 list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/main\\.cpp$")
+# src/counting/ replaces the global operator new to count heap allocations. It must only be
+# linked into binaries that want that (the CLI's --trace, the allocation tests), never into
+# the library: in the main test binary it would take over from ASan's operator new.
+list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/counting/.*")
+set(BIBBITY_COUNTING_SOURCES ${PROJECT_SOURCE_DIR}/src/counting/alloc_counter.cpp)
 
 if(BIBBITY_SOURCES)
   add_library(bibbity_core STATIC ${BIBBITY_SOURCES})
@@ -88,7 +93,7 @@ else()
 endif()
 
 if(EXISTS ${PROJECT_SOURCE_DIR}/src/main.cpp)
-  add_executable(bibbity ${PROJECT_SOURCE_DIR}/src/main.cpp)
+  add_executable(bibbity ${PROJECT_SOURCE_DIR}/src/main.cpp ${BIBBITY_COUNTING_SOURCES})
   target_link_libraries(bibbity PRIVATE bibbity_core)
 endif()
 
@@ -114,8 +119,10 @@ if(BIBBITY_BUILD_TESTS)
   # new/delete mismatch checks) if it were linked into the main test binary.
   file(GLOB_RECURSE BIBBITY_ALLOC_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/allocation/*.cpp)
   if(BIBBITY_ALLOC_SOURCES)
-    add_executable(bibbity_alloc_tests ${BIBBITY_ALLOC_SOURCES})
+    add_executable(bibbity_alloc_tests ${BIBBITY_ALLOC_SOURCES} ${BIBBITY_COUNTING_SOURCES})
     target_link_libraries(bibbity_alloc_tests PRIVATE bibbity_core GTest::gtest_main)
+    target_include_directories(bibbity_alloc_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+    target_compile_definitions(bibbity_alloc_tests PRIVATE BIBBITY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     gtest_discover_tests(bibbity_alloc_tests
       WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
       DISCOVERY_MODE PRE_TEST)

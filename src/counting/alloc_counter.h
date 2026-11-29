@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace bibbity::test {
@@ -7,6 +8,9 @@ namespace bibbity::test {
 // Totals since program start, kept by the replaced operator new/delete in alloc_counter.cpp.
 std::int64_t allocations();
 std::int64_t deallocations();
+
+// The live allocation count, for the trace (bibbity::g_alloc_counter).
+std::atomic<std::int64_t>* allocation_counter();
 
 // Counts what happens between construction and the call:
 //
