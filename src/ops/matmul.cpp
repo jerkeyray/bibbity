@@ -70,4 +70,13 @@ void matmul(ConstTensorView x, ConstTensorView w, TensorView out) {
     }
 }
 
+void linear(ConstTensorView x, ConstTensorView w, TensorView out) {
+    BIBBITY_CHECK(x.rank() == 2 && out.rank() == 2, "linear: x [T, K], out [T, N]");
+    if (x.shape(0) == 1) {
+        matvec(w, x.row(0), out.row(0));
+    } else {
+        matmul(x, w, out);
+    }
+}
+
 }  // namespace bibbity::ops

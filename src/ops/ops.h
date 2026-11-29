@@ -56,6 +56,11 @@ void matvec(ConstTensorView w, ConstTensorView x, TensorView y);
 // Row m of out is matvec(w, x[m]). Prefill (many tokens) is this op.
 void matmul(ConstTensorView x, ConstTensorView w, TensorView out);
 
+// out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec, T > 1 (prefill)
+// → matmul. Every linear layer goes through here, so this is where the fast GEMV (M7) and
+// GEMM (M8) plug in. Bit-identical either way today (a matmul row is a matvec).
+void linear(ConstTensorView x, ConstTensorView w, TensorView out);
+
 // ---- Model-specific ----
 
 // out[t] = table[ids[t]]. table [V, H], out [T, H] with T = ids.size(). A row copy, no math.
