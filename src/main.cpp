@@ -1,9 +1,12 @@
 // bibbity command-line entry point (FR-23). Grows a subcommand per milestone.
 //
 //   bibbity load <model_dir> [--willneed]              time the load, count page faults (M3)
-//   bibbity generate <model_dir> <ids_file> [n] [--trace]
-//                                                      greedy-generate n tokens (default 32);
+//   bibbity generate <model_dir> <ids_file> [n] [--trace] [sampling flags]
+//                                                      generate n tokens (default 32), greedy
+//                                                      unless sampling flags are given;
 //                                                      --trace: per-op table for the decode steps
+//     sampling (M6): --temp T  --top-k K  --top-p P  --presence X  --seed S
+//                    --recommended  (Qwen3.5 text, thinking off: T 1.0, top-k 20, presence 2.0)
 //   bibbity bench-decode <model_dir> [ctx ...]         decode tok/s at each context length (M5)
 //   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes (M5)
 //
@@ -30,6 +33,7 @@
 #include "model/forward.h"
 #include "model/weights.h"
 #include "runtime/trace.h"
+#include "sample/sampler.h"
 #include "state/state.h"
 
 namespace {
@@ -151,7 +155,7 @@ void print_trace(std::int64_t steps) {
 }
 
 int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64_t max_new,
-                 bool with_trace) {
+                 bool with_trace, const SamplingParams& sp) {
     std::vector<std::int32_t> prompt;
     {
         std::ifstream f(ids_path);
@@ -181,6 +185,7 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
     ModelState state = make_state(c, ctx);
     Workspace ws = make_workspace(c, kDefaultChunk, ctx);
     Tensor logits({c.vocab});
+    Sampler sampler(c.vocab, sp);
     const auto t0 = Clock::now();
     forward(m->w, c, prompt, state, ws, logits.view());
     const double prefill_ms = ms_since(t0);
@@ -194,7 +199,8 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
     }
     const auto t1 = Clock::now();
     while (static_cast<std::int64_t>(out.size()) < max_new) {
-        const std::int32_t next = argmax(logits.view());
+        const std::int32_t next = sampler.sample(logits.view());
+        sampler.observe(next);
         out.push_back(next);
         if (next == kImEnd || static_cast<std::int64_t>(out.size()) == max_new) break;
         const std::int32_t one[] = {next};
@@ -212,6 +218,14 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
         prompt.size(), prefill_ms, static_cast<double>(prompt.size()) / (prefill_ms / 1e3),
         static_cast<long long>(steps), decode_ms,
         steps > 0 ? static_cast<double>(steps) / (decode_ms / 1e3) : 0.0);
+    if (sp.temperature > 0.0f) {
+        std::fprintf(stderr,
+                     "sampling: temperature %.2f, top-k %lld, top-p %.2f, presence %.2f, seed "
+                     "%llu\n",
+                     static_cast<double>(sp.temperature), static_cast<long long>(sp.top_k),
+                     static_cast<double>(sp.top_p), static_cast<double>(sp.presence_penalty),
+                     static_cast<unsigned long long>(sp.seed));
+    }
     if (with_trace && steps > 0) print_trace(steps);
     return 0;
 }
@@ -299,6 +313,8 @@ int usage() {
                  "usage:\n"
                  "  bibbity load <model_dir> [--willneed]\n"
                  "  bibbity generate <model_dir> <ids_file> [n] [--trace]\n"
+                 "      [--temp T] [--top-k K] [--top-p P] [--presence X] [--seed S]\n"
+                 "      [--recommended]\n"
                  "  bibbity bench-decode <model_dir> [ctx ...]   (default 64 512 2048 8192)\n"
                  "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n");
     return 2;
@@ -316,18 +332,42 @@ int main(int argc, char** argv) {
     if (cmd == "generate" && argc >= 4) {
         std::int64_t n = 32;
         bool with_trace = false;
+        SamplingParams sp;  // greedy
         for (int i = 4; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--trace") == 0) {
+            const std::string a = argv[i];
+            const bool has_value = i + 1 < argc;
+            if (a == "--trace") {
                 with_trace = true;
-            } else {
+            } else if (a == "--recommended") {
+                sp = qwen_recommended(sp.seed);
+            } else if (a == "--temp" && has_value) {
+                sp.temperature = std::strtof(argv[++i], nullptr);
+            } else if (a == "--top-k" && has_value) {
+                sp.top_k = std::atoll(argv[++i]);
+            } else if (a == "--top-p" && has_value) {
+                sp.top_p = std::strtof(argv[++i], nullptr);
+            } else if (a == "--presence" && has_value) {
+                sp.presence_penalty = std::strtof(argv[++i], nullptr);
+            } else if (a == "--seed" && has_value) {
+                sp.seed = std::strtoull(argv[++i], nullptr, 10);
+            } else if (!a.empty() && a[0] != '-') {
                 n = std::atoll(argv[i]);
+            } else {
+                std::fprintf(stderr, "error: unknown or incomplete flag %s\n", a.c_str());
+                return usage();
             }
         }
         if (n <= 0) {
             std::fprintf(stderr, "error: n must be > 0\n");
             return 2;
         }
-        return cmd_generate(dir, argv[3], n, with_trace);
+        // Bad sampling values are user input, not bugs: reject them here rather than let
+        // the sampler's checks abort.
+        if (!(sp.temperature >= 0.0f) || sp.top_k < 0 || !(sp.top_p > 0.0f && sp.top_p <= 1.0f)) {
+            std::fprintf(stderr, "error: need --temp >= 0, --top-k >= 0, 0 < --top-p <= 1\n");
+            return 2;
+        }
+        return cmd_generate(dir, argv[3], n, with_trace, sp);
     }
     if (cmd == "bench-decode") {
         return cmd_bench_decode(dir, parse_contexts(argc, argv, 3, {64, 512, 2048, 8192}));
