@@ -32,6 +32,8 @@ Generate text (tokenization stays in Python in v1):
 ```bash
 uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B tools/prompts/short_chat.txt > /tmp/ids.txt
 ./build/release/bibbity generate models/Qwen3.5-0.8B /tmp/ids.txt 32 [--trace]   # --trace: per-op time, bytes, GB/s, allocs
+./build/release/bibbity generate models/Qwen3.5-0.8B /tmp/ids.txt 32 --recommended --seed 1   # sampled (Qwen3.5 text settings)
+./build/release/bibbity generate models/Qwen3.5-0.8B /tmp/ids.txt 32 --temp 0.7 --top-k 20 --top-p 0.8 --presence 1.5 --seed 7
 uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --decode <ids printed above>
 ```
 
@@ -40,6 +42,7 @@ uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --dec
 - Tests: any `tests/**/*_test.cpp` is compiled into `bibbity_tests` and discovered by ctest. `BIBBITY_SOURCE_DIR` is defined for locating `golden/` and fixtures.
 - Exception: `tests/allocation/` builds its own binary, `bibbity_alloc_tests`, linked with `src/counting/` (a replaced global `operator new` that counts allocations; in the main test binary it would take over from ASan's). It proves moves don't allocate and a decode step allocates nothing. The CLI links `src/counting/` too, for `--trace`.
 - Benches: any `bench/**/*_bench.cpp` is compiled into `bibbity_bench`.
+- Sampling: greedy by default. `--recommended` is Qwen3.5's text setting with thinking off (temperature 1.0, top-k 20, top-p 1.0, presence penalty 2.0). The same seed gives the same tokens on any machine: the RNG (`src/sample/rng.h`) and its float conversion are ours, not `<random>`'s. `./build/release/bench/bibbity_bench --benchmark_filter='Sample|Sort|Nth|Argmax'` times it.
 - Engine: every `src/**/*.cpp` except `main.cpp` goes into `bibbity_core`; the `bibbity` CLI builds once `src/main.cpp` exists.
 - Vectorization remarks: `cmake --preset release -DBIBBITY_VEC_REPORT=ON`.
 - Different target CPU: `-DBIBBITY_MCPU=...`.
