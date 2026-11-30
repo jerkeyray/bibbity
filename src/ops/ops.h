@@ -56,9 +56,17 @@ void matvec(ConstTensorView w, ConstTensorView x, TensorView y);
 // Row m of out is matvec(w, x[m]). Prefill (many tokens) is this op.
 void matmul(ConstTensorView x, ConstTensorView w, TensorView out);
 
-// out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec, T > 1 (prefill)
-// → matmul. Every linear layer goes through here, so this is where the fast GEMV (M7) and
-// GEMM (M8) plug in. Bit-identical either way today (a matmul row is a matvec).
+// The fast GEMV (M7, written by the user; src/ops/gemv.cpp). Same contract as matvec:
+// w [N, K], x [K], y [N], contiguous, y not overlapping w or x. x may start at any float
+// offset (it's often a row of a bigger tensor), so don't assume x is 16-byte aligned.
+// Results may differ from matvec by summation order only (CR-2): tests/unit/ops_gemv_test.cpp
+// checks it against matvec, and bench/micro/gemv_bench.cpp measures it per weight shape.
+void matvec_fast(ConstTensorView w, ConstTensorView x, TensorView y);
+
+// out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec_fast, T > 1
+// (prefill) → matmul. Every linear layer goes through here, so this is where the fast GEMV
+// (M7) and GEMM (M8) plug in. Once they sum in a different order, one token through
+// matvec_fast and the same token inside a prefill no longer give bit-identical results.
 void linear(ConstTensorView x, ConstTensorView w, TensorView out);
 
 // ---- Model-specific ----
