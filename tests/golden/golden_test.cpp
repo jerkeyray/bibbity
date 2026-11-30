@@ -309,8 +309,10 @@ void e2e_test(const std::string& name) {
                 got == want ? "identical to HF" : "DIFFER");
 }
 
-// Prefill of n tokens vs prefill of n-k then k single-token decodes: the same math in the
-// same order (masked scores are exact zeros), so the logits must be equal bit for bit.
+// Prefill of n tokens vs prefill of n-k then k single-token decodes. With the naive kernels
+// it's the same math in the same order, bit for bit. But decode goes through matvec_fast
+// (M7) and prefill through matmul, which sum in different orders once they're fast, so the
+// test allows fp32 noise (CR-2): logits within 1e-4 of the largest logit, same argmax.
 TEST(E2E, PrefillThenDecodeEqualsRecompute) {
 #ifndef NDEBUG
     if (!env_on("BIBBITY_GOLDEN_ALL"))
@@ -336,9 +338,16 @@ TEST(E2E, PrefillThenDecodeEqualsRecompute) {
         forward(m->w, c, std::span(ids).subspan(i, 1), inc, ws, b.view());
     }
     EXPECT_EQ(inc.pos, full.pos);
+    float scale = 0.0f;
+    float worst = 0.0f;
     for (std::int64_t i = 0; i < c.vocab; ++i) {
-        ASSERT_EQ(a.data()[i], b.data()[i]) << "logit " << i;
+        scale = std::max(scale, std::abs(a.data()[i]));
+        worst = std::max(worst, std::abs(a.data()[i] - b.data()[i]));
     }
+    EXPECT_LE(worst, 1e-4f * scale) << "largest logit difference";
+    EXPECT_EQ(argmax(a.view()), argmax(b.view()));
+    std::printf("[prefill vs decode] worst logit diff %.2e (largest logit %.2f)\n",
+                static_cast<double>(worst), static_cast<double>(scale));
 }
 
 // A prompt in 5-token chunks vs one chunk: the state carries between chunks exactly as
