@@ -117,9 +117,10 @@ void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::i
     }
     {
         // Tied output layer: logits = embed · h_last. The embedding table is [vocab, hidden],
-        // already the [out, in] layout matvec wants. A third of all decode bytes.
+        // already the [out, in] layout matvec wants. A third of all decode bytes, so it goes
+        // through the fast GEMV like every other decode-shaped product.
         BIBBITY_TRACE("lm_head", c.vocab * c.hidden * 4);
-        ops::matvec(w.embed.view(), last, logits);
+        ops::matvec_fast(w.embed.view(), last, logits);
     }
     ws.arena.release(mark);
 }
