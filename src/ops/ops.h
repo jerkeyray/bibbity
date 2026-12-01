@@ -63,10 +63,17 @@ void matmul(ConstTensorView x, ConstTensorView w, TensorView out);
 // checks it against matvec, and bench/micro/gemv_bench.cpp measures it per weight shape.
 void matvec_fast(ConstTensorView w, ConstTensorView x, TensorView y);
 
+// The prefill matmul (src/ops/gemm.cpp): same contract as matmul, computed by Accelerate's
+// cblas_sgemm as a stand-in until a research question needs our own GEMM (M8, parked).
+// Differs from matmul by summation order (CR-2), possibly depending on M; checked by
+// tests/unit/ops_gemm_test.cpp.
+void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out);
+
 // out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec_fast, T > 1
-// (prefill) → matmul. Every linear layer goes through here, so this is where the fast GEMV
-// (M7) and GEMM (M8) plug in. Once they sum in a different order, one token through
-// matvec_fast and the same token inside a prefill no longer give bit-identical results.
+// (prefill) → matmul_fast. Every linear layer goes through here. The two sum in different
+// orders, so one token through matvec_fast and the same token inside a prefill don't give
+// bit-identical results. (Prefills split into different chunk sizes still do, as long as
+// matmul_fast's per-row order doesn't depend on M: true for Accelerate.)
 void linear(ConstTensorView x, ConstTensorView w, TensorView out);
 
 // ---- Model-specific ----

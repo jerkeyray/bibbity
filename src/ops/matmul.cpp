@@ -75,7 +75,7 @@ void linear(ConstTensorView x, ConstTensorView w, TensorView out) {
     if (x.shape(0) == 1) {
         matvec_fast(w, x.row(0), out.row(0));
     } else {
-        matmul(x, w, out);
+        matmul_fast(x, w, out);
     }
 }
 

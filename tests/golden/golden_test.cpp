@@ -12,7 +12,8 @@
 //   always:                 Layers.ShortChat; E2E.ShortChat in optimized builds
 //   BIBBITY_GOLDEN_ALL=1:   all Layers and E2E for short_chat, code, long_context, plus
 //                           Layers.Long4k (only layers 0, 3, 12, 23 are dumped for it)
-//   BIBBITY_GOLDEN_4K=1:    E2E.Long4k (3932 tokens: about 15 minutes with naive kernels)
+//   BIBBITY_GOLDEN_4K=1:    E2E.Long4k (3932 tokens: about 1 minute in release; the naive
+//                           attention's T^2 dominates now that prefill matmul is sgemm)
 
 #include <gtest/gtest.h>
 
@@ -351,7 +352,9 @@ TEST(E2E, PrefillThenDecodeEqualsRecompute) {
 }
 
 // A prompt in 5-token chunks vs one chunk: the state carries between chunks exactly as
-// between decode steps, so the logits must be equal bit for bit.
+// between decode steps, so the logits must be equal bit for bit. That also needs the prefill
+// matmul to give each row the same result whatever M is. Accelerate's sgemm does (measured,
+// 2026-12-01); a GEMM whose summation order depends on M would need a CR-2 tolerance here.
 TEST(E2E, ChunkedPrefillEqualsOneChunk) {
 #ifndef NDEBUG
     if (!env_on("BIBBITY_GOLDEN_ALL"))
@@ -423,7 +426,7 @@ TEST(E2E, LongContext) {
 
 TEST(E2E, Long4k) {
     if (!env_on("BIBBITY_GOLDEN_4K"))
-        GTEST_SKIP() << "set BIBBITY_GOLDEN_4K=1 (~15 min with naive kernels)";
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_4K=1 (~1 min in release)";
     e2e_test("long_4k");
 }
 
