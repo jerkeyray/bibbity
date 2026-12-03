@@ -9,6 +9,7 @@
 //                    --recommended  (Qwen3.5 text, thinking off: T 1.0, top-k 20, presence 2.0)
 //   bibbity bench-decode <model_dir> [ctx ...]         decode tok/s at each context length (M5)
 //   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes (M5)
+//   bibbity prefix-bench <model_dir> <ids_file>        R1: prefix-cache checkpoint policies
 //
 // Tokenization stays in Python in v1 (FR-7):
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B prompt.txt > ids.txt
@@ -32,6 +33,7 @@
 #include "loader/safetensors.h"
 #include "model/forward.h"
 #include "model/weights.h"
+#include "research/prefix_bench.h"
 #include "runtime/trace.h"
 #include "sample/sampler.h"
 #include "state/state.h"
@@ -329,6 +331,24 @@ int cmd_memory(const std::string& dir, const std::vector<std::int64_t>& contexts
     return 0;
 }
 
+int cmd_prefix_bench(const std::string& dir, const std::string& ids_path) {
+    std::vector<std::int32_t> text;
+    {
+        std::ifstream f(ids_path);
+        long long id = 0;
+        while (f >> id) text.push_back(static_cast<std::int32_t>(id));
+    }
+    if (text.size() < 2600) {
+        std::fprintf(stderr, "error: %s needs at least 2,600 token ids (has %zu)\n",
+                     ids_path.c_str(), text.size());
+        return 1;
+    }
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    run_prefix_bench(m->w, m->cfg, make_workloads(text));
+    return 0;
+}
+
 int usage() {
     std::fprintf(stderr,
                  "usage:\n"
@@ -338,7 +358,8 @@ int usage() {
                  "      [--temp T] [--top-k K] [--top-p P] [--presence X] [--seed S]\n"
                  "      [--recommended]\n"
                  "  bibbity bench-decode <model_dir> [ctx ...]   (default 64 512 2048 8192)\n"
-                 "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n");
+                 "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n"
+                 "  bibbity prefix-bench <model_dir> <ids_file>  (ids: >= 2,600 tokens of text)\n");
     return 2;
 }
 
@@ -390,6 +411,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_generate(dir, argv[3], n, with_trace, sp);
+    }
+    if (cmd == "prefix-bench" && argc >= 4) {
+        return cmd_prefix_bench(dir, argv[3]);
     }
     if (cmd == "bench-decode") {
         return cmd_bench_decode(dir, parse_contexts(argc, argv, 3, {64, 512, 2048, 8192}));

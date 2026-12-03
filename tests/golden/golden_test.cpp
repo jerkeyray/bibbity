@@ -32,9 +32,11 @@
 #include "loader/npy.h"
 #include "loader/safetensors.h"
 #include "model/forward.h"
+#include "model/prefix_prefill.h"
 #include "model/weights.h"
 #include "ops/ops.h"
 #include "runtime/arena.h"
+#include "state/prefix_cache.h"
 #include "state/state.h"
 #include "test_paths.h"
 
@@ -414,6 +416,65 @@ TEST(E2E, Bf16EqualsFp32) {
         }
         step = {argmax(a.view())};
     }
+}
+
+// CR-7: a request served from the prefix cache gets exactly the logits it would get from
+// scratch, at prefill and for the decode steps after it. Requests built from the
+// long_context prompt: one cached, one that diverges between checkpoints (and saves one at
+// its branch point), one that extends the first (resumes at its end-of-prompt checkpoint),
+// and one that resumes at the branch checkpoint.
+TEST(E2E, PrefixCacheEqualsFromScratch) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("long_context"), m);
+    const ModelConfig& c = m->cfg;
+    Golden G("long_context");
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    ASSERT_GE(ids.size(), 600u);
+    auto span = [&](std::size_t a, std::size_t b) {
+        return std::vector<std::int32_t>(ids.begin() + static_cast<std::ptrdiff_t>(a),
+                                         ids.begin() + static_cast<std::ptrdiff_t>(b));
+    };
+    std::vector<std::int32_t> diverged = span(0, 300);
+    const std::vector<std::int32_t> tail = span(500, 600);
+    diverged.insert(diverged.end(), tail.begin(), tail.end());
+    // r3 repeats r2's first 300 tokens with a new tail: resumes at the branch checkpoint
+    // r2 saved at 300.
+    std::vector<std::int32_t> again = span(0, 300);
+    const std::vector<std::int32_t> tail2 = span(400, 450);
+    again.insert(again.end(), tail2.begin(), tail2.end());
+    const std::vector<std::vector<std::int32_t>> requests = {span(0, 400), diverged, ids, again};
+    const std::int64_t want_resume[] = {0, 256, 400, 300};
+
+    const auto ctx = static_cast<std::int64_t>(ids.size()) + 4;
+    Workspace ws = make_workspace(c, kDefaultChunk, ctx);
+    PrefixCache cache(c);
+    const CheckpointPolicy policy{128, true, true};
+    for (std::size_t r = 0; r < requests.size(); ++r) {
+        SCOPED_TRACE(::testing::Message() << "request " << r);
+        ModelState sa = make_state(c, ctx);
+        ModelState sb = make_state(c, ctx);
+        Tensor a({c.vocab});
+        Tensor b({c.vocab});
+        const PrefillStats st =
+            prefill_with_cache(m->w, c, &cache, policy, requests[r], sa, ws, a.view());
+        EXPECT_EQ(st.resumed, want_resume[r]);
+        forward(m->w, c, requests[r], sb, ws, b.view());  // from scratch
+        for (int step = 0; step < 4; ++step) {
+            for (std::int64_t v = 0; v < c.vocab; ++v) {
+                ASSERT_EQ(a.data()[v], b.data()[v]) << "step " << step << ", logit " << v;
+            }
+            const std::int32_t next[] = {argmax(a.view())};
+            forward(m->w, c, next, sa, ws, a.view());
+            forward(m->w, c, next, sb, ws, b.view());
+        }
+    }
+    std::printf("[prefix cache] %lld tokens, %lld checkpoints, %.1f MB KV + %.1f MB checkpoints\n",
+                static_cast<long long>(cache.tokens()), static_cast<long long>(cache.checkpoints()),
+                static_cast<double>(cache.kv_bytes()) / 1e6,
+                static_cast<double>(cache.checkpoint_bytes()) / 1e6);
 }
 
 TEST(Layers, ShortChat) {
