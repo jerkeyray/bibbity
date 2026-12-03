@@ -18,6 +18,7 @@
 #include <span>
 
 #include "runtime/tensor.h"
+#include "runtime/weight.h"
 
 namespace bibbity::ops {
 
@@ -69,18 +70,28 @@ void matvec_fast(ConstTensorView w, ConstTensorView x, TensorView y);
 // tests/unit/ops_gemm_test.cpp.
 void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out);
 
+// bf16 weights, same contracts as matvec_fast / matmul_fast. The weights widen exactly to
+// fp32 and the kernels keep the fp32 summation order, so results equal the fp32 kernels' on
+// the widened weights bit for bit (tests/unit/ops_bf16_test.cpp). Half the bytes read.
+void matvec_bf16(Bf16Matrix w, ConstTensorView x, TensorView y);
+void matmul_bf16(ConstTensorView x, Bf16Matrix w, TensorView out);
+
 // out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec_fast, T > 1
 // (prefill) → matmul_fast. Every linear layer goes through here. The two sum in different
 // orders, so one token through matvec_fast and the same token inside a prefill don't give
 // bit-identical results. (Prefills split into different chunk sizes still do, as long as
 // matmul_fast's per-row order doesn't depend on M: true for Accelerate.)
 void linear(ConstTensorView x, ConstTensorView w, TensorView out);
+// The same for a Weight in either format: dispatches on format and T.
+void linear(ConstTensorView x, const Weight& w, TensorView out);
 
 // ---- Model-specific ----
 
 // out[t] = table[ids[t]]. table [V, H], out [T, H] with T = ids.size(). A row copy, no math.
 // Every id must be in [0, V).
 void embedding(ConstTensorView table, std::span<const std::int32_t> ids, TensorView out);
+// The same for a Weight table in either format (bf16 rows are widened, exactly).
+void embedding(const Weight& table, std::span<const std::int32_t> ids, TensorView out);
 
 // Rotary position embedding, in place, on x [T, heads, head_dim]. Only the first
 // `rotary_dim` dims of each head rotate (Qwen3.5: 64 of 256); the rest pass through.

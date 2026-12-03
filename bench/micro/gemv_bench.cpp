@@ -4,6 +4,8 @@
 //   Naive       ops::matvec, the M1 oracle (one dependency chain per row)
 //   Fast        ops::matvec_fast at 1, 4 and 10 threads (the "threads" arg). 4 threads mostly
 //               land on the 4 P cores (QoS user-interactive); 10 uses the E cores too
+//   Bf16        ops::matvec_bf16 at 1, 4 and 10 threads: bf16 weights (half the bytes), widened
+//               in registers. GB/s counts bf16 bytes, so % of ceiling compares directly
 //   Accelerate  cblas_sgemv, Apple's library, as an outside reference line. It may use more
 //               than one core and Apple's matrix hardware, so read it as "what's possible
 //               on this machine", not a like-for-like single-thread number.
@@ -46,10 +48,19 @@ constexpr std::int64_t kWorkingSet = std::int64_t{512} << 20;
 // enough copies of a [n, k] matrix to cover the working set (at least one).
 struct Weights {
     std::vector<Tensor> copies;
+    std::vector<std::vector<std::uint16_t>> bf16;  // used instead of copies for Impl::Bf16
     Tensor x;
     Tensor y;
 
-    Weights(std::int64_t n, std::int64_t k) : x({k}), y({n}) {
+    Weights(std::int64_t n, std::int64_t k, bool as_bf16 = false) : x({k}), y({n}) {
+        std::fill_n(x.data(), k, 1.0f);
+        if (as_bf16) {
+            const std::int64_t count = std::max<std::int64_t>(1, kWorkingSet / (n * k * 2));
+            for (std::int64_t c = 0; c < count; ++c) {
+                bf16.emplace_back(static_cast<std::size_t>(n * k), std::uint16_t{0x3A83});
+            }
+            return;
+        }
         const std::int64_t bytes = n * k * 4;
         const std::int64_t count = std::max<std::int64_t>(1, kWorkingSet / bytes);
         copies.reserve(static_cast<std::size_t>(count));
@@ -57,23 +68,32 @@ struct Weights {
             copies.emplace_back(std::initializer_list<std::int64_t>{n, k});
             std::fill_n(copies.back().data(), n * k, 0.001f);  // touch every page
         }
-        std::fill_n(x.data(), k, 1.0f);
     }
 };
 
-enum class Impl { Naive, Fast, Accelerate };
+enum class Impl { Naive, Fast, Bf16, Accelerate };
 
 template <Impl impl>
 void BM_Gemv(benchmark::State& state) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     const std::int64_t n = state.range(0);
     const std::int64_t k = state.range(1);
-    if constexpr (impl == Impl::Fast) sched::set_threads(static_cast<int>(state.range(2)));
-    Weights w(n, k);
+    if constexpr (impl == Impl::Fast || impl == Impl::Bf16) {
+        sched::set_threads(static_cast<int>(state.range(2)));
+    }
+    Weights w(n, k, impl == Impl::Bf16);
+    const std::size_t count = impl == Impl::Bf16 ? w.bf16.size() : w.copies.size();
     std::size_t next = 0;
     for (auto _ : state) {
-        const Tensor& m = w.copies[next];
-        next = next + 1 == w.copies.size() ? 0 : next + 1;
+        const std::size_t cur = next;
+        next = next + 1 == count ? 0 : next + 1;
+        if constexpr (impl == Impl::Bf16) {
+            ops::matvec_bf16({w.bf16[cur].data(), n, k}, w.x.view(), w.y.view());
+            benchmark::DoNotOptimize(w.y.data());
+            benchmark::ClobberMemory();
+            continue;
+        }
+        const Tensor& m = w.copies[cur];
         if constexpr (impl == Impl::Naive) {
             ops::matvec(m.view(), w.x.view(), w.y.view());
         } else if constexpr (impl == Impl::Fast) {
@@ -85,7 +105,7 @@ void BM_Gemv(benchmark::State& state) {
         benchmark::DoNotOptimize(w.y.data());
         benchmark::ClobberMemory();
     }
-    const double bytes = static_cast<double>(n * k * 4);
+    const double bytes = static_cast<double>(n * k * (impl == Impl::Bf16 ? 2 : 4));
     const auto iters = static_cast<double>(state.iterations());
     state.SetBytesProcessed(static_cast<std::int64_t>(iters * bytes));
     state.counters["pct_1t"] =
@@ -124,6 +144,7 @@ void shapes_threads(benchmark::internal::Benchmark* b) {
 
 BENCHMARK(BM_Gemv<Impl::Naive>)->Name("Gemv/Naive")->Apply(shapes);
 BENCHMARK(BM_Gemv<Impl::Fast>)->Name("Gemv/Fast")->Apply(shapes_threads);
+BENCHMARK(BM_Gemv<Impl::Bf16>)->Name("Gemv/Bf16")->Apply(shapes_threads);
 BENCHMARK(BM_Gemv<Impl::Accelerate>)->Name("Gemv/Accelerate")->Apply(shapes);
 
 }  // namespace

@@ -29,6 +29,25 @@ void embedding(ConstTensorView table, std::span<const std::int32_t> ids, TensorV
     }
 }
 
+void embedding(const Weight& table, std::span<const std::int32_t> ids, TensorView out) {
+    if (table.format() == WeightFormat::F32) {
+        embedding(table.f32(), ids, out);
+        return;
+    }
+    const Bf16Matrix t = table.bf16();
+    BIBBITY_CHECK(out.rank() == 2 && out.is_contiguous(), "embedding: out [T, H], contiguous");
+    BIBBITY_CHECK(out.shape(0) == static_cast<std::int64_t>(ids.size()),
+                  "embedding: out needs one row per id");
+    BIBBITY_CHECK(out.shape(1) == t.cols, "embedding: out row length must equal table's");
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const std::int64_t id = ids[i];
+        BIBBITY_CHECK(id >= 0 && id < t.rows, "embedding: token id out of range");
+        const std::uint16_t* src = t.data + id * t.cols;
+        float* dst = out.data() + static_cast<std::int64_t>(i) * t.cols;
+        for (std::int64_t h = 0; h < t.cols; ++h) dst[h] = bf16_to_float(src[h]);
+    }
+}
+
 void rope(TensorView x, std::span<const std::int64_t> positions, std::int64_t rotary_dim,
           double theta) {
     BIBBITY_CHECK(x.rank() == 3 && x.is_contiguous(),

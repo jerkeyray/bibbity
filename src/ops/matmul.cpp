@@ -79,4 +79,15 @@ void linear(ConstTensorView x, ConstTensorView w, TensorView out) {
     }
 }
 
+void linear(ConstTensorView x, const Weight& w, TensorView out) {
+    BIBBITY_CHECK(x.rank() == 2 && out.rank() == 2, "linear: x [T, K], out [T, N]");
+    if (w.format() == WeightFormat::F32) {
+        linear(x, w.f32(), out);
+    } else if (x.shape(0) == 1) {
+        matvec_bf16(w.bf16(), x.row(0), out.row(0));
+    } else {
+        matmul_bf16(x, w.bf16(), out);
+    }
+}
+
 }  // namespace bibbity::ops
