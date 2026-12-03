@@ -1,0 +1,87 @@
+#pragma once
+// A persistent thread pool for decode-sized parallel loops.
+//
+// A decode step runs ~150 GEMVs, many of them 20-200 microseconds long. Starting threads per
+// call (std::thread, std::async) costs tens of microseconds each time, and a condition
+// variable wake is ~10-50 us on macOS. So the workers live for the whole process and, after
+// a job, spin for a short while waiting for the next one before going to sleep. Between the
+// GEMVs of one token they never sleep, so a job starts in well under a microsecond.
+//
+// run(n, f) calls f(0) .. f(n-1), each exactly once, spread over the workers and the calling
+// thread, and returns when all are done. Tasks are claimed dynamically (a shared counter), so
+// fast P cores take more tasks than slow E cores. run() never allocates (PR-3): the task is
+// passed as a function pointer + context, not a std::function.
+//
+// Not reentrant: f must not call run() on the same pool, and only one thread may call run()
+// at a time.
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace bibbity::sched {
+
+class ThreadPool {
+  public:
+    // n_threads counts the calling thread: ThreadPool(1) starts no workers and runs
+    // everything inline.
+    explicit ThreadPool(int n_threads);
+    ~ThreadPool();
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    int size() const { return static_cast<int>(workers_.size()) + 1; }
+
+    template <class F>
+    void run(int n, F& f) {
+        run_raw(n, [](void* ctx, int i) { (*static_cast<F*>(ctx))(i); }, &f);
+    }
+
+    using TaskFn = void (*)(void* ctx, int i);
+    void run_raw(int n, TaskFn fn, void* ctx);
+
+  private:
+    void worker_loop();
+    // Claim and run tasks of the job published as `word`'s generation until none are left.
+    void drain();
+
+    std::vector<std::thread> workers_;
+
+    // The current job's function. Written by run() before it publishes the job in `next_`
+    // (release); read by workers after they see it (acquire). Atomics so a late worker
+    // reading them while run() writes the next job is not a data race: its claim then fails
+    // and it discards what it read.
+    std::atomic<TaskFn> fn_{nullptr};
+    std::atomic<void*> ctx_{nullptr};
+
+    // Generation (bits 32-63), task count (16-31) and next task to claim (0-15), packed so a
+    // claim (compare-and-swap) can only succeed for the job the worker read fn_/ctx_ for.
+    alignas(128) std::atomic<std::uint64_t> next_{0};
+    alignas(128) std::atomic<int> done_{0};  // tasks finished in the current job
+    // Wake-up: the generation workers watch, and how many are asleep on cv_. Sleeping uses a
+    // mutex + condition variable, not std::atomic::wait: with Apple clang 21's libc++
+    // headers against the system libc++, notify_all didn't wake a waiting worker (measured
+    // 2026-12-03: the destructor hung in join). Sleeping is the rare path, so its cost
+    // doesn't matter.
+    alignas(128) std::atomic<std::uint32_t> seq_{0};
+    std::atomic<int> sleepers_{0};
+    std::atomic<bool> stop_{false};
+    std::mutex m_;
+    std::condition_variable cv_;
+};
+
+// The process-wide pool, created on first use with default_threads() threads.
+ThreadPool& pool();
+
+// Recreate the process-wide pool with n threads (caller included). Not while a run() is in
+// progress. For benches and the CLI's --threads.
+void set_threads(int n);
+
+// BIBBITY_THREADS if set, else every core (hw.ncpu): decode is bandwidth-bound and the E
+// cores add bandwidth (docs/machine-profile.md: 82 GB/s on the P cores, 129 on all 10).
+int default_threads();
+
+}  // namespace bibbity::sched
