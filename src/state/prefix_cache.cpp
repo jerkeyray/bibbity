@@ -231,7 +231,7 @@ void PrefixCache::insert(std::span<const std::int32_t> tokens, const ModelState*
 
     // 2. Attach each checkpoint to the node covering its position, unless one is there.
     // Dropping a duplicate is safe only because the state after p tokens is a pure function
-    // of those tokens, bit for bit (CR-7): any checkpoint at the same position on the same
+    // of those tokens, bit for bit: any checkpoint at the same position on the same
     // path holds identical bytes. A nondeterministic kernel would break this silently.
     for (StateCheckpoint& c : ckpts) {
         if (c.pos <= 0 || c.pos > n) continue;

@@ -1,6 +1,5 @@
 #pragma once
-// A small seeded RNG whose output is the same on every platform and standard library
-// (FR-12).
+// A small seeded RNG whose output is the same on every platform and standard library.
 //
 // Why not <random>: std::mt19937_64's bit stream is fixed by the standard, but
 // std::uniform_real_distribution isn't. libc++ and libstdc++ turn the same bits into

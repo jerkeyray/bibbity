@@ -6,25 +6,32 @@
 
 ---
 
-bibbity runs Qwen3.5-0.8B, a hybrid model with 18 Gated DeltaNet layers and 6 gated attention layers, on the CPU of an M5 MacBook Pro. Every speed it reports is a fraction of a measured hardware ceiling, with prefill and decode measured separately.
+bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML framework. The model is a hybrid: 18 Gated DeltaNet layers, which keep a fixed-size recurrent state, and 6 attention layers with a KV cache. The engine is a base for experiments on running hybrid models.
 
-## Architecture
+| | |
+| --- | --- |
+| decode | 48 tok/s (bf16 weights, 10 threads, 56% of measured memory bandwidth) |
+| prefill | ~250 tok/s on a 634-token prompt |
+| correctness | greedy output identical to Hugging Face fp32 on every test prompt, up to 4K tokens |
 
-- **Loader:** mmaps safetensors; weights in fp32, then bf16 and int8.
-- **Forward pass:** one code path for prefill and decode. A prompt goes through in chunks; a decode step is one token.
-- **Kernels:**
-  - GEMV for decode, on a thread pool
-  - GEMM for prefill, NEON and SME2
-  - attention with online softmax, and chunked DeltaNet
-  - int8 dot-product kernels
-- **State:** a paged KV cache for the attention layers and a fixed-size recurrent state for the DeltaNet layers.
-- **Memory:** everything is allocated up front; a decode step makes no heap allocations.
-- **Generation:**
-  - greedy decoding and sampling
-  - speculative decoding with the model's MTP head
-  - prefix caching across requests
-  - continuous batching
-- **Correctness:** tested layer by layer against Hugging Face, and every fast kernel against a naive one.
+## What's in it
+
+- safetensors loader; bf16 weights used straight from the mmapped file
+- one forward pass for prefill and decode, with a paged KV cache and the DeltaNet state carried between calls
+- NEON GEMV for decode on a persistent thread pool; Accelerate `sgemm` for prefill
+- sampling (temperature, top-k, top-p, presence penalty) with a portable seeded RNG
+- zero heap allocations per decode step
+- a prefix cache for the hybrid model: a radix tree of KV plus DeltaNet state checkpoints, with eviction
+
+Every fast kernel is tested against a naive one, and the model layer by layer against Hugging Face.
+
+## Prefix caching for a hybrid model
+
+A transformer can reuse a cached prefix from any position. A hybrid can only resume where it saved its DeltaNet state, and each save is 20 MB. Findings so far ([notes](docs/notes/prefix-caching.md)):
+
+- checkpoint where requests branch, not on a fixed grid: 5–7× more reuse per MB
+- under a memory budget, evict by tokens saved × uses ÷ age: within 6 points of an unlimited cache on 16% of the memory
+- store checkpoints in bf16: half the size, no change in output
 
 ## Build
 
@@ -32,4 +39,4 @@ bibbity runs Qwen3.5-0.8B, a hybrid model with 18 Gated DeltaNet layers and 6 ga
 cmake --workflow --preset release
 ```
 
-Setup, model download and all commands: [docs/setup.md](docs/setup.md).
+Model download, tests and every command: [docs/setup.md](docs/setup.md). Measured machine limits: [docs/machine-profile.md](docs/machine-profile.md). Notes on what each part taught: [docs/notes](docs/notes).

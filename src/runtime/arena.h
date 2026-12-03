@@ -4,7 +4,7 @@
 //
 // The forward pass needs many temporaries (projection outputs, scores, FFN activations).
 // Allocating them as Tensors costs a heap allocation each, every call. With an arena the
-// heap is touched once, at startup; a decode step then allocates nothing (PR-3).
+// heap is touched once, at startup; a decode step then allocates nothing.
 //
 // Allocation is stack-like: take a mark, allocate, release back to the mark. The forward
 // pass releases each layer's temporaries before the next layer, so the arena only has to
@@ -42,7 +42,7 @@ class Arena {
 
     std::int64_t capacity() const { return buf_.numel(); }
     std::int64_t used() const { return used_; }
-    std::int64_t high_water() const { return high_water_; }  // MR-3: allocated vs used
+    std::int64_t high_water() const { return high_water_; }  // allocated vs used
 
   private:
     Tensor buf_;  // 1-D, 128-byte aligned

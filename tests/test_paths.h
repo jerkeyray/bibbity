@@ -2,7 +2,7 @@
 
 // Where tests find the model and golden dumps. Both are gitignored, so on a clean clone
 // they're absent: tests that need them call skip_unless_present(), which skips with a
-// clear message (ER-1 stays green), unless BIBBITY_REQUIRE_GOLDEN=1, which turns the skip
+// clear message (a clean clone stays green), unless BIBBITY_REQUIRE_GOLDEN=1, which turns the skip
 // into a failure (scripts/check_all.sh sets it, so local regressions can't hide as skips).
 
 #include <gtest/gtest.h>

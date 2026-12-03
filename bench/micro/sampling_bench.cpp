@@ -1,5 +1,5 @@
-// M6 prove-it: what picking a token costs over Qwen3.5's 248,320 logits, next to a decode
-// step (~300 ms with naive kernels, and the goal is a few ms).
+// What picking a token costs over Qwen3.5's 248,320 logits, next to a decode step
+// (~20 ms).
 //
 // The question is full sort (O(V log V)) vs selection (nth_element, O(V)) for top-k.
 // top-p without top-k needs the full sort, so it's the expensive setting.

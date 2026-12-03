@@ -1,7 +1,7 @@
 #pragma once
-// Picks the next token from the logits (FR-11), reproducibly for a given seed (FR-12).
+// Picks the next token from the logits, reproducibly for a given seed.
 //
-// Order (D6.2), on a copy of the logits:
+// Order, on a copy of the logits:
 //   1. presence penalty: tokens already generated lose `presence_penalty`
 //   2. temperature 0: return the argmax (greedy). Otherwise divide by the temperature.
 //   3. top-k: keep the k largest, sorted (partial_sort for small k, nth_element + sort
@@ -16,7 +16,7 @@
 // stay in id order, which is also fixed.
 //
 // Memory: every buffer is sized to the vocab once, in the constructor. sample() never
-// touches the heap, so a decode step still makes zero allocations (PR-3).
+// touches the heap, so a decode step still makes zero allocations.
 
 #include <cstdint>
 #include <vector>

@@ -1,4 +1,4 @@
-// The sampler runs once per decode step, so it must not allocate either (PR-3): every
+// The sampler runs once per decode step, so it must not allocate either: every
 // buffer is sized to the vocab in the constructor.
 
 #include <gtest/gtest.h>

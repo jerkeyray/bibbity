@@ -1,4 +1,4 @@
-# M3 notes
+# Loading the model
 
 - **The C++ engine matches HF on everything built so far.** All 24 FFNs, the 6 attention layers, both norms in every layer, the final norm and the logits are within 1.5e-6 relative error on all three prompts, with the same next token. Each stage is fed HF's own input, so an error can't come from an earlier stage.
 - **safetensors = 8-byte length + JSON + raw bytes.** Validate everything before trusting it: the header length, every offset in bounds, and size = numel × dtype size. An overflowing shape product is UB, so check each multiply.
@@ -12,7 +12,3 @@
 - **Attention one head at a time** keeps only one [T, T] score matrix alive (64 MB at 4K tokens instead of 512 MB).
 - **q_proj is [q | gate] per head,** not all q then all gate. The layer test would catch the wrong split immediately.
 - **Golden tests skip without the model,** so a clean clone stays green. `scripts/check_all.sh` makes a skip a failure, so it can't hide locally.
-
-## Must explain
-- Why a warm mmap load is faster than reading the file, and what a major vs minor fault is:
-- Why feeding each stage the golden input (not our previous output) makes failures easy to locate:

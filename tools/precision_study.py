@@ -1,18 +1,18 @@
-"""M2 prove-it: how much accuracy each precision choice costs.
+"""How much accuracy each precision choice costs.
 
     uv run --project tools python tools/precision_study.py models/Qwen3.5-0.8B          # all parts
     uv run --project tools python tools/precision_study.py models/Qwen3.5-0.8B --part ops
 
 Part bf16  HF in bf16 vs the fp32 golden dumps: how far the last logits move, and where greedy
-           decoding first diverges. Calibrates what to expect from M10 (bf16 weights).
+           decoding first diverges.
 Part ops   Our NumPy reference in float64 is the "true" answer. Run it fully in float32, then
            float64 with just one op group in float32: which ops cost the most accuracy.
 Part rope  float64 vs float32 RoPE angles (how HF computes them) against the HF golden logits:
            does the angle precision matter at the positions we test?
 Part state The DeltaNet state stored in bf16 instead of fp32 (half the per-token state traffic):
-           how far do the logits drift, and does the error grow with position? (M4 prove-it)
+           how far do the logits drift, and does the error grow with position?
 
-Prints markdown tables, ready for temp_docs/logs.md.
+Prints markdown tables.
 """
 
 from __future__ import annotations

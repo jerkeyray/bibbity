@@ -1,4 +1,4 @@
-# R1 notes: prefix caching for a hybrid model
+# Prefix caching for a hybrid model
 
 - **A hybrid can only resume where it saved:** attention KV for [0, p) is valid at any p, but DeltaNet state exists only at checkpoints. A request matching m cached tokens resumes at the last checkpoint at or before m.
 - **Checkpoints are expensive:** 18 DeltaNet layers × (1 MiB state + 72 KiB conv) = 20.2 MB, the same as ~820 tokens of KV (24 KiB each, fp32). Where you put them is the whole problem.
@@ -6,21 +6,10 @@
 - **Fixed grids are fragile:** with a 500-token shared prompt, a checkpoint every 512 or 1,024 tokens reuses nothing. Every 64 reuses most of it but stores 600+ MB, mostly on unique suffixes nobody comes back to. A first sweep with a 512-token prompt made "every 512" look perfect, purely by alignment luck.
 - **The best checkpoint is at the branch point, and only the second request can make it:** the first request can't know where later ones will diverge. The second one finds out at lookup, and its own prefill passes through that position, so it saves the state there for everyone after. One 20 MB checkpoint saved 80% of the few-shot workload's prefill.
 - **Multi-turn wants end checkpoints:** each turn extends the last one exactly. End + branch is best or tied on all three workloads.
-- **Next question: eviction.** End checkpoints on one-off requests are pure waste (12 × 20 MB in the shared-prompt workload). Which checkpoints are worth keeping, under a memory budget?
+- **End checkpoints on one-off requests are waste:** 12 × 20 MB in the shared-prompt workload. Under a memory budget, something has to decide which checkpoints to keep.
 - **Simulate what's deterministic:** token counts depend only on which checkpoints exist, not on the numbers inside them. A metadata-only cache gives exact counts with no model, so a full eviction sweep runs in 0.5 s instead of hours. A golden test runs the same requests both ways and checks they agree, evictions included.
 - **Utility eviction wins:** score = tokens this checkpoint saves over the one above it × (1 + times used) ÷ (1 + requests since last use). On a mixed stream of 48 requests it beats LRU and LFU at every budget. With 8 checkpoints (162 MB) it computes 38–39% of the prompt tokens, vs 32% with no limit (~1 GB).
 - **LRU fails like a classic cache under a scan:** with room for one checkpoint, every one-off request's end checkpoint pushes out the branch checkpoint everyone shares, so nothing is reused. Utility gives a fresh, unused checkpoint with a small gap a low score, so the shared one survives.
-
 - **bf16 checkpoints are free:** rounding the state to bf16 once, at save time, halves a checkpoint (10.8 MB) and changed no greedy token in any of 9 resumes. It's a single rounding; afterwards everything runs in fp32. (Keeping the state in bf16 all the time would round every token and drift.)
 - **Short memory isn't unimportant memory:** zeroing the heads that forget fastest broke the very next token. Those heads hold the last few tokens, exactly what the next prediction needs. "Forgets in 5 tokens" means it can be rebuilt from 5 tokens of replay, not that it can be dropped. The error fades as new tokens refill them (KL 1.5e-2 → 4e-4 → 2e-5 after 1 → 16 → 128 tokens).
 - **Calibrate on real text:** with the input-dependent decay, 127 of 288 heads forget within 16 tokens and 96 remember more than 256, close to the static estimate (135 / 93).
-
-## Must explain
-- Why a transformer can resume at any cached position and a hybrid can't:
-- Why a cached request's logits are bit-identical to computing it from scratch, and what would break that:
-- Why the branch checkpoint can only be created by the second request:
-- Why grid checkpoints are fragile:
-- Why token counts can be simulated without running the model:
-- Why LRU loses the shared checkpoint at a budget of 1, and why utility doesn't:
-- Why one bf16 rounding of the state at a checkpoint is harmless, but a bf16 state during inference drifts:
-- Why dropping the shortest-memory heads hurts the next token most:

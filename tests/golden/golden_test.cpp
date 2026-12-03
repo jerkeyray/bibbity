@@ -1,4 +1,4 @@
-// Golden harness (FR-25): the C++ engine against the HF fp32 dumps from tools/golden_dump.py.
+// Golden tests: the C++ engine against the HF fp32 dumps from tools/golden_dump.py.
 //
 // Two kinds of test:
 //   Layers.*   each stage fed the *golden* input, compared with the golden output. Errors
@@ -8,12 +8,11 @@
 //              (prefill once, then decode one token at a time with the state), and that
 //              prefill + decode gives bit-identical logits to recomputing from scratch.
 //
-// Which prompts run (naive kernels are slow; ASan and TSan much slower):
+// Which prompts run (ASan and TSan are slow):
 //   always:                 Layers.ShortChat; E2E.ShortChat in optimized builds
 //   BIBBITY_GOLDEN_ALL=1:   all Layers and E2E for short_chat, code, long_context, plus
 //                           Layers.Long4k (only layers 0, 3, 12, 23 are dumped for it)
-//   BIBBITY_GOLDEN_4K=1:    E2E.Long4k (3932 tokens: about 1 minute in release; the naive
-//                           attention's T^2 dominates now that prefill matmul is sgemm)
+//   BIBBITY_GOLDEN_4K=1:    E2E.Long4k (3932 tokens, about 1 minute in release)
 
 #include <gtest/gtest.h>
 
@@ -43,10 +42,10 @@
 namespace bibbity {
 namespace {
 
-// Relative to the largest |value| in the golden array. The M2 NumPy reference reached
-// ~7e-6 against these dumps (chained, through all 24 layers); the C++ naive ops sum in a
-// different order. 1e-4 leaves room for that and still catches any real bug (those are
-// 1e-2 or worse).
+// Relative to the largest |value| in the golden array. The NumPy reference reaches ~7e-6
+// against these dumps (chained, through all 24 layers); the C++ ops sum in a different
+// order. 1e-4 leaves room for that and still catches any real bug (those are 1e-2 or
+// worse).
 constexpr double kTol = 1e-4;
 constexpr std::int32_t kImEnd = 248046;  // <|im_end|>
 
@@ -251,7 +250,7 @@ void layers_test(const std::string& name) {
 // ---------------------------------------------------------------------------
 
 // Max error of final_norm by token position, in 8 buckets: does error grow along the
-// sequence (the DeltaNet state carries it forward)? M4 prove-it.
+// sequence (the DeltaNet state carries it forward)?
 void print_error_by_position(ConstTensorView got, const Tensor& want, std::int64_t hidden) {
     const std::int64_t T = want.numel() / hidden;
     const std::int64_t buckets = std::min<std::int64_t>(8, T);
@@ -312,10 +311,9 @@ void e2e_test(const std::string& name) {
                 got == want ? "identical to HF" : "DIFFER");
 }
 
-// Prefill of n tokens vs prefill of n-k then k single-token decodes. With the naive kernels
-// it's the same math in the same order, bit for bit. But decode goes through matvec_fast
-// (M7) and prefill through matmul, which sum in different orders once they're fast, so the
-// test allows fp32 noise (CR-2): logits within 1e-4 of the largest logit, same argmax.
+// Prefill of n tokens vs prefill of n-k then k single-token decodes. Decode goes through the
+// GEMV and prefill through the GEMM, which sum in different orders, so the test allows fp32
+// noise: logits within 1e-4 of the largest logit, same argmax.
 TEST(E2E, PrefillThenDecodeEqualsRecompute) {
 #ifndef NDEBUG
     if (!env_on("BIBBITY_GOLDEN_ALL"))
@@ -355,8 +353,8 @@ TEST(E2E, PrefillThenDecodeEqualsRecompute) {
 
 // A prompt in 5-token chunks vs one chunk: the state carries between chunks exactly as
 // between decode steps, so the logits must be equal bit for bit. That also needs the prefill
-// matmul to give each row the same result whatever M is. Accelerate's sgemm does (measured,
-// 2026-12-01); a GEMM whose summation order depends on M would need a CR-2 tolerance here.
+// matmul to give each row the same result whatever M is. Accelerate's sgemm does; a GEMM
+// whose summation order depends on M would need a tolerance here.
 TEST(E2E, ChunkedPrefillEqualsOneChunk) {
 #ifndef NDEBUG
     if (!env_on("BIBBITY_GOLDEN_ALL"))
@@ -418,7 +416,7 @@ TEST(E2E, Bf16EqualsFp32) {
     }
 }
 
-// CR-7: a request served from the prefix cache gets exactly the logits it would get from
+// A request served from the prefix cache gets exactly the logits it would get from
 // scratch, at prefill and for the decode steps after it. Requests built from the
 // long_context prompt: one cached, one that diverges between checkpoints (and saves one at
 // its branch point), one that extends the first (resumes at its end-of-prompt checkpoint),

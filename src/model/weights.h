@@ -2,11 +2,12 @@
 
 // All text-model weights. The 2D matrices (every projection and the embedding) are Weights:
 // by default bf16, borrowed zero-copy from the mmapped checkpoint (1.5 GB, nothing copied at
-// load), or with WeightFormat::F32 widened to owned fp32 Tensors (3 GB, the M3 path). Both
-// give bit-identical results (runtime/weight.h). The small vectors (norms, conv, decay
-// params) are always fp32 Tensors. A bf16 ModelWeights must not outlive its Safetensors. Shapes are checked against the config: a
-// wrong or missing tensor is a load error naming it (FR-4). Vision and MTP weights are
-// never touched (FR-3).
+// load), or with WeightFormat::F32 widened to owned fp32 Tensors (3 GB). Both give
+// bit-identical results (runtime/weight.h). The small vectors (norms, conv, decay params)
+// are always fp32 Tensors. A bf16 ModelWeights must not outlive its Safetensors.
+//
+// Shapes are checked against the config: a wrong or missing tensor is a load error naming
+// it. Vision and MTP weights are never touched.
 //
 // Linear weights keep nn.Linear's [out, in] layout, the order ops::matvec/matmul expect.
 

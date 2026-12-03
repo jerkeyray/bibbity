@@ -1,4 +1,4 @@
-"""Qwen3.5-0.8B text model in plain NumPy: the reference the C++ engine is checked against (M2).
+"""Qwen3.5-0.8B text model in plain NumPy: the reference the C++ engine is checked against.
 
 No torch, no transformers: the weights are read straight from the safetensors file and every
 op is written out. DeltaNet runs in its recurrent form, token by token, which is what the
@@ -41,8 +41,8 @@ GROUPS = ("matmul", "norm", "attention", "deltanet", "rope", "conv", "act")
 
 class Weights:
     """A safetensors file is: 8-byte little-endian header length, a JSON header mapping each
-    tensor name to {dtype, shape, data_offsets}, then the raw bytes. The C++ loader (M3) will
-    read it the same way. The file is memory-mapped, so nothing is read until it's used."""
+    tensor name to {dtype, shape, data_offsets}, then the raw bytes. The C++ loader reads
+    it the same way. The file is memory-mapped, so nothing is read until it's used."""
 
     def __init__(self, model_dir: Path):
         files = sorted(model_dir.glob("*.safetensors"))
@@ -116,7 +116,7 @@ class Precision:
     """dtype per op group. Each op casts its inputs to its group's dtype and computes there."""
     dtypes: dict[str, type] = field(default_factory=lambda: {g: np.float32 for g in GROUPS})
     rope_like_hf: bool = False  # True: compute RoPE angles in float32 like HF, else in float64
-    state_bf16: bool = False    # True: round the DeltaNet state to bf16 after every update (M4 study)
+    state_bf16: bool = False    # True: round the DeltaNet state to bf16 after every update
 
     @staticmethod
     def uniform(dtype) -> "Precision":

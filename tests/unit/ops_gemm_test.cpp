@@ -1,10 +1,10 @@
-// matmul_fast (the prefill matmul, Accelerate stand-in) against the naive matmul.
+// matmul_fast (the prefill matmul, through Accelerate) against the naive matmul.
 //
 // Same two checks as ops_gemv_test.cpp:
 //   - Exact: small-integer data, so every sum is exact in any order and the result must
 //     match matmul bit for bit. Catches a wrong transpose flag or leading dimension, which
 //     would still give plausible-looking floats.
-//   - Close: random floats, within an fp32 summation-order tolerance (CR-2).
+//   - Close: random floats, within an fp32 summation-order tolerance.
 // Shapes: odd sizes, M = 2 (the smallest prefill), and the model's projections at a few
 // chunk lengths. out sits between sentinels; x starts at an odd float offset.
 

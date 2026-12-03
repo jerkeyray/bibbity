@@ -26,8 +26,8 @@ target_compile_options(bibbity_flags INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion
   $<$<NOT:$<CONFIG:Debug>>:-mcpu=${BIBBITY_MCPU}>
   # Apple clang's machine outliner pulls repeated instruction runs out into OUTLINED_FUNCTION_*
-  # helpers even at -O3; inside a hot loop that adds a call/return per pass (cost 18% in the
-  # M0 FMA bench). Off for engine, tests and benches in optimized builds.
+  # helpers even at -O3; inside a hot loop that adds a call/return per pass (18% in the FMA
+  # bench). Off for engine, tests and benches in optimized builds.
   $<$<NOT:$<CONFIG:Debug>>:-mno-outline>
 )
 if(BIBBITY_VEC_REPORT)
@@ -72,7 +72,6 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Engine: every .cpp under src/ except main.cpp goes into bibbity_core.
-# While src/ is empty, bibbity_core is an INTERFACE library.
 # ---------------------------------------------------------------------------
 file(GLOB_RECURSE BIBBITY_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/*.cpp)
 list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/main\\.cpp$")
@@ -82,20 +81,12 @@ list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/main\\.cpp$")
 list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/counting/.*")
 set(BIBBITY_COUNTING_SOURCES ${PROJECT_SOURCE_DIR}/src/counting/alloc_counter.cpp)
 
-if(BIBBITY_SOURCES)
-  add_library(bibbity_core STATIC ${BIBBITY_SOURCES})
-  target_include_directories(bibbity_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(bibbity_core PUBLIC bibbity_flags "-framework Accelerate")
-else()
-  add_library(bibbity_core INTERFACE)
-  target_include_directories(bibbity_core INTERFACE ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(bibbity_core INTERFACE bibbity_flags "-framework Accelerate")
-endif()
+add_library(bibbity_core STATIC ${BIBBITY_SOURCES})
+target_include_directories(bibbity_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(bibbity_core PUBLIC bibbity_flags "-framework Accelerate")
 
-if(EXISTS ${PROJECT_SOURCE_DIR}/src/main.cpp)
-  add_executable(bibbity ${PROJECT_SOURCE_DIR}/src/main.cpp ${BIBBITY_COUNTING_SOURCES})
-  target_link_libraries(bibbity PRIVATE bibbity_core)
-endif()
+add_executable(bibbity ${PROJECT_SOURCE_DIR}/src/main.cpp ${BIBBITY_COUNTING_SOURCES})
+target_link_libraries(bibbity PRIVATE bibbity_core)
 
 # ---------------------------------------------------------------------------
 # Tests: every tests/**/*_test.cpp into one gtest binary.

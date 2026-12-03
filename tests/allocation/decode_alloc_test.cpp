@@ -1,4 +1,4 @@
-// PR-3: a decode step makes zero heap allocations. Everything it needs was allocated once
+// A decode step makes zero heap allocations. Everything it needs was allocated once
 // up front: the weights, the ModelState (caches, DeltaNet state), the Workspace (arena,
 // positions buffer) and the logits. Counted with the replaced operator new (see
 // src/counting/), so any hidden allocation, a std::string, a vector growing, a temporary

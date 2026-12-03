@@ -1,10 +1,10 @@
 #pragma once
-// Prefill a request through a PrefixCache (R1): resume from the best checkpoint, prefill the
+// Prefill a request through a PrefixCache: resume from the best checkpoint, prefill the
 // rest, saving checkpoints where the policy says, then add the request to the cache.
 //
 // Splitting a prefill at checkpoint positions is exact (chunked prefill gives the same
 // logits bit for bit), so a request served from the cache gets exactly the logits it would
-// get from scratch (CR-7: E2E.PrefixCacheEqualsFromScratch in tests/golden/golden_test.cpp).
+// get from scratch (E2E.PrefixCacheEqualsFromScratch in tests/golden/golden_test.cpp).
 
 #include <cstdint>
 #include <span>

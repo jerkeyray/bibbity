@@ -1,19 +1,11 @@
-// Prefill matmul: out = x wᵀ for many tokens, through Accelerate's cblas_sgemm.
+// Prefill matmul: out = x wᵀ for many tokens, through Accelerate's cblas_sgemm. The naive
+// matmul runs prefill at ~5 tok/s; this runs it at ~250.
 //
-// A stand-in, not a kernel (plan.md §0, Phase A2). The research phases run prefill thousands
-// of times and the naive matmul does 4.8 tok/s, so prefill calls Apple's library until a
-// research question needs our own GEMM (M8, parked; the user's if it comes back, and it
-// replaces this body the way matvec_fast replaces matvec).
-//
-// Gotchas:
-//   - Layout. Weights are [out, in] = [N, K], row-major, so x wᵀ is "x times w transposed":
-//     CblasRowMajor, x NoTrans, w Trans. No copy or repack: sgemm reads wᵀ in place.
-//   - Summation order. Accelerate blocks K and may use the SME units, so results differ
-//     from matmul in the last bits (CR-2), and may depend on M. Tests compare within an
-//     fp32 tolerance, never bit for bit.
-//   - Threads. Accelerate may run on several cores by itself. That's fine for a stand-in,
-//     but it isn't our thread pool, and timings include whatever it decided.
-//   - int. CBLAS takes int dimensions; our shapes are far below 2^31 but it's checked.
+// - Weights are [out, in] = [N, K] row-major, so x wᵀ is CblasNoTrans for x and CblasTrans
+//   for w. sgemm reads wᵀ in place, no copy.
+// - Accelerate blocks K and uses the SME units, so results differ from matmul in the last
+//   bits. Tests compare within an fp32 tolerance.
+// - CBLAS takes int dimensions; checked.
 
 // The new CBLAS headers (the old declarations are deprecated since macOS 13.3).
 #define ACCELERATE_NEW_LAPACK
@@ -73,9 +65,9 @@ void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out) {
         return;
     }
 
-    // In the same blocks of w's rows as matmul_bf16, so the two run identical sgemm calls and
-    // give bit-identical results: Accelerate's summation order depends on N (measured
-    // 2026-12-03: a 3-row last block summed differently from the same rows inside a full one).
+    // Same blocks of w's rows as matmul_bf16, so both make identical sgemm calls and give
+    // identical results. Accelerate's summation order depends on N: a 3-row last block sums
+    // differently from the same rows inside a bigger call.
     const std::int64_t block = gemm_block_rows(k);
     for (std::int64_t r0 = 0; r0 < n; r0 += block) {
         const std::int64_t rows = std::min(block, n - r0);

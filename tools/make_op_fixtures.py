@@ -1,4 +1,4 @@
-"""Generate NumPy reference fixtures for the M1 ops as a C++ header.
+"""Generate NumPy reference fixtures for the ops as a C++ header.
 
     uv run --project tools python tools/make_op_fixtures.py          # writes tests/unit/op_fixtures.h
 
@@ -6,7 +6,7 @@ Inputs are float32 (what the engine stores). Expected outputs are computed in fl
 those exact float32 inputs, then rounded to float32. So the reference is as accurate as a
 float32 answer can be, and a test's tolerance measures only the C++ op's own rounding error.
 
-The formulas follow transformers' modeling_qwen3_5.py (see temp_docs/model-notes.md):
+The formulas follow transformers' modeling_qwen3_5.py:
   rmsnorm_1p   x * rsqrt(mean(x^2) + eps) * (1 + w)       layer norms, q/k norms, final norm
   rmsnorm      x * rsqrt(mean(x^2) + eps) * w             DeltaNet output norm (plain w)
   l2norm       x * rsqrt(sum(x^2) + eps)                  DeltaNet q/k (eps on the sum)

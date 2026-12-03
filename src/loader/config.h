@@ -1,6 +1,6 @@
 #pragma once
 
-// Model hyperparameters, read from config.json (FR-2: nothing model-specific is hardcoded).
+// Model hyperparameters, read from config.json: nothing model-specific is hardcoded.
 
 #include <cstdint>
 #include <string>

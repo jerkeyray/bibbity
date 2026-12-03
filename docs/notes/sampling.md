@@ -1,16 +1,11 @@
-# M6 notes
+# Sampling
 
 - **Order:** presence penalty → temperature (0 = greedy) → top-k → softmax → top-p → draw. Each step works on a copy of the logits, so the model's output is never changed.
 - **Reproducible means owning the RNG:** `std::mt19937_64`'s bits are fixed by the standard, but `std::uniform_real_distribution` isn't, so libc++ and libstdc++ give different floats for the same seed. Ours: splitmix64 seeding → xoshiro256** → top 53 bits × 2⁻⁵³, an exact [0, 1) double. The test pins the first outputs against a Python implementation.
 - **Ties decide determinism:** candidates are ordered by (logit desc, id asc), a strict total order. So the kept set and its order don't depend on how the standard library implements `sort` or `nth_element`. Pure top-k without sorting would sample from an implementation-defined order.
 - **Big-O lied:** for top-20 over 248,320 logits, `partial_sort` (a heap, O(V log k)) takes 0.11 ms and `nth_element` (quickselect, O(V)) takes 0.98 ms. The heap throws most logits away after one compare with its top. Quickselect moves everything around on every pass. The heap wins up to k of a few thousand.
-- **A full sort is the expensive setting:** top-p with no top-k needs the whole vocab sorted: 11.6 ms. That's 4% of today's 300 ms decode step, but it would be most of a fast one. Qwen's recommended settings use top-k 20, which costs 0.12 ms.
+- **A full sort is the expensive setting:** top-p with no top-k needs the whole vocab sorted: 11.6 ms. That's 4% of a 300 ms naive decode step, and over half of a 21 ms fast one. Qwen's recommended settings use top-k 20, which costs 0.12 ms.
 - **A loop-carried load:** `best = p[i] > p[best] ? i : best` re-reads `p[best]` every iteration, so each step waits on the last one's load. `argmax()` went from 0.37 to 0.11 ms with the best value kept in a register; the sampler's greedy path had the same bug (0.47 ms with its copy).
 - **Presence penalty is branchless:** `l - penalty * seen`. Seen tokens are scattered across the vocab, so a branch on them would mispredict.
 - **Zero allocations still holds:** all buffers are sized to the vocab once; a test checks `sample()` in the counting binary.
 - **Greedy vs sampled on the long prompt:** greedy stays faithful to the passage and doesn't repeat. Recommended sampling (seeds 1, 2) is fluent but slips in claims the passage never made. The same seed gives the same 64 tokens twice. In the trace, sampling is 0.19 ms of a 360 ms step (0.1%).
-
-## Must explain
-- Why `uniform_real_distribution` breaks reproducibility, and what makes our conversion exact:
-- Why partial_sort beats nth_element for small k, despite the worse big-O:
-- Why top-p alone is 100× more expensive than top-k + top-p, and what you'd do if you needed it fast:

@@ -1,11 +1,11 @@
-// matvec_fast (M7, the user's GEMV) against the naive matvec.
+// matvec_fast (the GEMV) against the naive matvec.
 //
 // Two kinds of check:
 //   - Exact: small-integer data. Every product and partial sum is an integer below 2^24, so
 //     fp32 adds them exactly in any order, and a correct kernel must match matvec bit for
 //     bit. This catches indexing bugs (a skipped tail, a wrong row stride, an off-by-one
 //     between threads) that a tolerance would hide on long rows.
-//   - Close: random floats, within an fp32 summation-order tolerance (CR-2). Catches
+//   - Close: random floats, within an fp32 summation-order tolerance. Catches
 //     precision mistakes the integer test can't (accumulating in fp16, say).
 // Shapes: awkward sizes that aren't multiples of 4, 16 or a thread's share, plus every
 // decode weight shape of the model. Inputs start at odd float offsets, and y sits between

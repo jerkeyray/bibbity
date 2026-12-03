@@ -1,12 +1,12 @@
 #pragma once
 
-// Model layers built from the M1 ops. Naive and single-threaded. Each mixer takes the
+// Model layers, built from the ops. Each mixer takes the
 // tokens of this call (a prompt chunk, or one token while decoding) plus the sequence's
 // state, and updates the state.
 //
 // Temporaries come from `arena` and are released before returning, so a layer never
-// touches the heap (PR-3). Every weight multiply goes through ops::linear, which picks
-// matvec for one token and matmul for many.
+// touches the heap. Every weight multiply goes through ops::linear, which picks the GEMV for
+// one token and the GEMM for many.
 
 #include <cstdint>
 #include <span>

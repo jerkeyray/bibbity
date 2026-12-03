@@ -1,19 +1,19 @@
-// bibbity command-line entry point (FR-23). Grows a subcommand per milestone.
+// bibbity command line.
 //
-//   bibbity load <model_dir> [--willneed]              time the load, count page faults (M3)
+//   bibbity load <model_dir> [--willneed]              time the load, count page faults
 //   bibbity generate <model_dir> <ids_file> [n] [--trace] [sampling flags]
 //                                                      generate n tokens (default 32), greedy
 //                                                      unless sampling flags are given;
 //                                                      --trace: per-op table for the decode steps
-//     sampling (M6): --temp T  --top-k K  --top-p P  --presence X  --seed S
+//     sampling: --temp T  --top-k K  --top-p P  --presence X  --seed S
 //                    --recommended  (Qwen3.5 text, thinking off: T 1.0, top-k 20, presence 2.0)
-//   bibbity bench-decode <model_dir> [ctx ...]         decode tok/s at each context length (M5)
-//   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes (M5)
-//   bibbity prefix-bench <model_dir> <ids_file>        R1: prefix-cache checkpoint policies
-//   bibbity prefix-evict <model_dir> <ids_file>        R1: eviction rules x budgets (simulated)
-//   bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  R1: drift from bf16/ragged checkpoints
+//   bibbity bench-decode <model_dir> [ctx ...]         decode tok/s at each context length
+//   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes
+//   bibbity prefix-bench <model_dir> <ids_file>        prefix-cache checkpoint policies
+//   bibbity prefix-evict <model_dir> <ids_file>        eviction rules x budgets (simulated)
+//   bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  drift from bf16/ragged checkpoints
 //
-// Tokenization stays in Python in v1 (FR-7):
+// Tokenization is in Python:
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B prompt.txt > ids.txt
 //   ./build/release/bibbity generate models/Qwen3.5-0.8B ids.txt 32
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --decode <ids>
@@ -71,7 +71,7 @@ struct Loaded {
 };
 
 // Config + checkpoint + fp32 weights, or nullptr after printing the error.
-// BIBBITY_WEIGHTS=f32 loads the matrices widened to fp32 (3 GB, the M3 path), for
+// BIBBITY_WEIGHTS=f32 loads the matrices widened to fp32 (3 GB), for
 // comparisons; the default is bf16, borrowed from the mmap.
 WeightFormat weight_format() {
     const char* v = std::getenv("BIBBITY_WEIGHTS");
@@ -88,7 +88,7 @@ std::unique_ptr<Loaded> load_model(const std::string& dir, bool willneed) {
         return nullptr;
     }
     if (willneed) {
-        st.value().file().advise_willneed();  // 2x faster cold (M3), small cost warm
+        st.value().file().advise_willneed();  // 2x faster cold, small cost warm
     }
     Result<ModelWeights> w = load_weights(st.value(), cfg.value(), weight_format());
     if (!w) {
@@ -206,7 +206,7 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
         }
     }
 
-    // Prefill and decode timed separately (PR-2): they're different problems.
+    // Prefill and decode timed separately: they're different problems.
     const std::int64_t ctx = static_cast<std::int64_t>(prompt.size()) + max_new;
     ModelState state = make_state(c, ctx);
     Workspace ws = make_workspace(c, kDefaultChunk, ctx);
@@ -265,8 +265,7 @@ std::vector<std::int64_t> parse_contexts(int argc, char** argv, int first,
 
 // Decode speed as the context grows. Timing doesn't depend on what's in the cache, only
 // on how much, so each run marks `ctx` positions as filled (zeros) instead of running a
-// prefill that would take minutes with naive kernels. The DeltaNet state is fixed size,
-// so only attention cost should grow.
+// prefill. The DeltaNet state is fixed size, so only attention cost should grow.
 int cmd_bench_decode(const std::string& dir, const std::vector<std::int64_t>& contexts) {
     const std::unique_ptr<Loaded> m = load_model(dir, true);
     if (!m) return 1;
@@ -313,7 +312,7 @@ int cmd_bench_decode(const std::string& dir, const std::vector<std::int64_t>& co
 }
 
 // What the state costs at each context length: the KV cache grows with it, the DeltaNet
-// state doesn't. Computed from real allocations (MR-3), fp32.
+// state doesn't. Computed from real allocations, fp32.
 int cmd_memory(const std::string& dir, const std::vector<std::int64_t>& contexts) {
     Result<ModelConfig> cfg = load_config(dir);
     if (!cfg) {

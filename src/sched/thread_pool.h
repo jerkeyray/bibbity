@@ -9,7 +9,7 @@
 //
 // run(n, f) calls f(0) .. f(n-1), each exactly once, spread over the workers and the calling
 // thread, and returns when all are done. Tasks are claimed dynamically (a shared counter), so
-// fast P cores take more tasks than slow E cores. run() never allocates (PR-3): the task is
+// fast P cores take more tasks than slow E cores. run() never allocates: the task is
 // passed as a function pointer + context, not a std::function.
 //
 // Not reentrant: f must not call run() on the same pool, and only one thread may call run()
@@ -63,9 +63,8 @@ class ThreadPool {
     alignas(128) std::atomic<int> done_{0};  // tasks finished in the current job
     // Wake-up: the generation workers watch, and how many are asleep on cv_. Sleeping uses a
     // mutex + condition variable, not std::atomic::wait: with Apple clang 21's libc++
-    // headers against the system libc++, notify_all didn't wake a waiting worker (measured
-    // 2026-12-03: the destructor hung in join). Sleeping is the rare path, so its cost
-    // doesn't matter.
+    // headers against the system libc++, notify_all didn't wake a waiting worker and the
+    // destructor hung in join. Sleeping is the rare path, so its cost doesn't matter.
     alignas(128) std::atomic<std::uint32_t> seq_{0};
     std::atomic<int> sleepers_{0};
     std::atomic<bool> stop_{false};

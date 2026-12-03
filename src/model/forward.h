@@ -1,16 +1,15 @@
 #pragma once
 
 // The full text model: embedding, 24 layers (DeltaNet or gated attention + SwiGLU FFN, each
-// with a residual), final norm, tied output layer. FR-5.
+// with a residual), final norm, tied output layer.
 //
 // Prefill and decode are the same code with a different token count: a prompt goes through
-// in chunks of up to ws.max_chunk tokens, a decode step is one token. Layers dispatch
-// per shape (ops::linear: matmul for a chunk, matvec for one token), so the fast GEMM (M8)
-// and GEMV (M7) slot in underneath without changing this file.
+// in chunks of up to ws.max_chunk tokens, a decode step is one token. ops::linear picks the
+// GEMM for a chunk and the GEMV for one token.
 //
 // Memory: everything a call needs comes from the Workspace (allocated once) and the
 // ModelState (allocated once per sequence). A decode step makes zero heap allocations
-// (PR-3, enforced by tests/allocation/decode_alloc_test.cpp).
+// (tests/allocation/decode_alloc_test.cpp).
 
 #include <cstdint>
 #include <functional>

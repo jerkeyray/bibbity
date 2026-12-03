@@ -103,7 +103,7 @@ TEST(TensorAlloc, ZerosAllocatesOnce) {
     EXPECT_EQ(c.allocs(), 1);
 }
 
-// --- M1 prove-it: passing a tensor ---
+// --- Passing a tensor ---
 // By value without std::move doesn't compile (copy is deleted), so these are the only ways.
 
 TEST(TensorAlloc, PassByConstRefAllocatesNothing) {

@@ -163,7 +163,7 @@ TEST(Safetensors, MappedFileMoves) {
     EXPECT_EQ(b.bytes().data(), p);  // same mapping, now owned by b
 }
 
-// The real checkpoint, when present: the header the M2 Python reader saw.
+// The real checkpoint, when present: the header the Python reference reads.
 TEST(Safetensors, RealCheckpoint) {
     const std::string dir = test::model_dir();
     BIBBITY_SKIP_UNLESS_EXISTS(dir);

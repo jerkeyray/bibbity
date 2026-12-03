@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the test suite under macOS `leaks` (ER-2). Uses the release build: leaks
+# Runs the test suite under macOS `leaks`. Uses the release build: leaks
 # does not work on ASan-instrumented binaries.
 #
 # Death tests are skipped: they fork a child that must abort, and under `leaks --atExit`

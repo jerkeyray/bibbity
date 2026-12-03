@@ -1,13 +1,13 @@
 #pragma once
 
-// Per-op trace (FR-24): wall time, bytes moved, heap allocations, per named op.
+// Per-op trace: wall time, bytes moved, heap allocations, per named op.
 //
 //     BIBBITY_TRACE("ffn.down", weight_bytes);   // times the rest of the enclosing scope
 //
 // Off by default: a scope then costs one predictable branch. On (bibbity generate --trace),
 // each scope adds its time, bytes and allocation count to its op's running total.
 // Bytes are what the op must read or write (weights plus activations), so time and bytes
-// give the op's bandwidth, comparable with the M0 ceiling.
+// give the op's bandwidth, comparable with the measured ceilings.
 //
 // Heap allocations are counted only in a binary that installs a counter: the CLI replaces
 // operator new and points g_alloc_counter at its count. Tests and the library don't.

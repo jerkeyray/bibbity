@@ -1,5 +1,5 @@
 #pragma once
-// R1 experiment 3: smaller DeltaNet checkpoints (docs/design/r1-prefix-cache.md).
+// Smaller DeltaNet checkpoints.
 //
 // A checkpoint is 18 layers x (16 heads x 128 x 128 fp32 = 64 KiB each + 72 KiB conv)
 // = 20.2 MB. Two lossy ways to shrink it:

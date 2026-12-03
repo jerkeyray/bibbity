@@ -2,7 +2,7 @@
 # The full local check: every preset, every golden prompt, leaks. Golden tests may not skip
 # here: a missing model/ or golden/ is a failure (BIBBITY_REQUIRE_GOLDEN=1), so a broken
 # local setup can't pass silently. Plain `cmake --workflow` skips them instead, so a clean
-# clone without the model still builds and tests green (ER-1).
+# clone without the model still builds and tests green.
 #
 #   scripts/check_all.sh            # debug + tsan (short golden), release (all golden), leaks
 set -euo pipefail

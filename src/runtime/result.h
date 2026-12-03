@@ -1,7 +1,7 @@
 #pragma once
 
 // Result<T>: either a value or an error message. For failures caused by the outside world
-// (a missing file, a malformed header, a wrong shape in a checkpoint: FR-4), where the
+// (a missing file, a malformed header, a wrong shape in a checkpoint), where the
 // caller should print a clear message, not crash. Programmer bugs still use BIBBITY_CHECK.
 //
 //     Result<ModelConfig> cfg = load_config(path);

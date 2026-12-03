@@ -1,12 +1,12 @@
 #pragma once
 
-// Naive reference ops (M1): simple, correct, single-threaded, no SIMD. Later milestones
-// add fast versions and test them against these.
+// The ops. The plain ones are naive reference versions: simple, single-threaded, no SIMD.
+// The fast kernels (matvec_fast, matmul_fast, the bf16 ones) are tested against them.
 //
 // Conventions for every op:
 //   - Inputs are ConstTensorView, outputs TensorView. Ops never allocate and never own:
 //     the caller provides the output buffer (a Tensor's view, or a slice of one).
-//   - Inputs and outputs must be contiguous (checked). Strided views come later.
+//   - Inputs and outputs must be contiguous (checked).
 //   - Shape mismatches abort with BIBBITY_CHECK.
 //   - "Row" ops (softmax, norms) work over the last dimension; every other dimension is
 //     treated as a batch of rows.
@@ -57,22 +57,18 @@ void matvec(ConstTensorView w, ConstTensorView x, TensorView y);
 // Row m of out is matvec(w, x[m]). Prefill (many tokens) is this op.
 void matmul(ConstTensorView x, ConstTensorView w, TensorView out);
 
-// The fast GEMV (M7, written by the user; src/ops/gemv.cpp). Same contract as matvec:
-// w [N, K], x [K], y [N], contiguous, y not overlapping w or x. x may start at any float
-// offset (it's often a row of a bigger tensor), so don't assume x is 16-byte aligned.
-// Results may differ from matvec by summation order only (CR-2): tests/unit/ops_gemv_test.cpp
-// checks it against matvec, and bench/micro/gemv_bench.cpp measures it per weight shape.
+// The fast GEMV (src/ops/gemv.cpp). Same contract as matvec: w [N, K], x [K], y [N],
+// contiguous, y not overlapping w or x. x may start at any float offset (it's often a row of
+// a bigger tensor). Differs from matvec by summation order only.
 void matvec_fast(ConstTensorView w, ConstTensorView x, TensorView y);
 
 // The prefill matmul (src/ops/gemm.cpp): same contract as matmul, computed by Accelerate's
-// cblas_sgemm as a stand-in until a research question needs our own GEMM (M8, parked).
-// Differs from matmul by summation order (CR-2), possibly depending on M; checked by
-// tests/unit/ops_gemm_test.cpp.
+// cblas_sgemm. Differs from matmul by summation order only.
 void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out);
 
 // bf16 weights, same contracts as matvec_fast / matmul_fast. The weights widen exactly to
 // fp32 and the kernels keep the fp32 summation order, so results equal the fp32 kernels' on
-// the widened weights bit for bit (tests/unit/ops_bf16_test.cpp). Half the bytes read.
+// the widened weights bit for bit. Half the bytes read.
 void matvec_bf16(Bf16Matrix w, ConstTensorView x, TensorView y);
 void matmul_bf16(ConstTensorView x, Bf16Matrix w, TensorView out);
 

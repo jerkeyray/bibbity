@@ -1,6 +1,6 @@
 #pragma once
 // A copy of every DeltaNet layer's state at one position: the thing a hybrid model needs to
-// resume a sequence there (docs/design/r1-prefix-cache.md).
+// resume a sequence there.
 //
 // The attention layers' KV cache isn't in here: KV for positions [0, p) is valid for any
 // resume point p, so it's stored once per token by the prefix cache. DeltaNet state is

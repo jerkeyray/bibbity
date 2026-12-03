@@ -66,7 +66,7 @@ void rope(TensorView x, std::span<const std::int64_t> positions, std::int64_t ro
         for (std::int64_t i = 0; i < half; ++i) {
             // Angle in double: theta = 1e7 makes high pairs turn very slowly, and at large
             // positions a float32 angle would lose digits before sin/cos even run. HF does
-            // this in float32; if the M3 golden tests disagree, mirror that instead.
+            // this in float32; the golden tests agree to fp32 noise either way.
             const double inv_freq =
                 std::pow(theta, -2.0 * static_cast<double>(i) / static_cast<double>(rotary_dim));
             const double angle = pos * inv_freq;

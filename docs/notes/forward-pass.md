@@ -1,4 +1,4 @@
-# M4 notes
+# The forward pass
 
 - **bibbity generates text:** "What is the capital of France?" → "The capital of France is Paris." Greedy tokens are identical to HF on every golden prompt: 8 to `<|im_end|>`, then 32 each on the 36-, 634- and 3932-token prompts.
 - **Chained forward, our outputs feeding each layer: worst rel error 9.7e-6.** It doesn't grow along the sequence: final_norm errors stay around 1e-4 from position 0 to 3931, and 1.5e-5 worst at 4K tokens.
@@ -9,8 +9,3 @@
 - **Logits only for the last token:** generation never needs the others, and the tied output layer is a 248,320-row matvec.
 - **A bf16 DeltaNet state drifts with position.** Logit drift is 0.05 at 24 tokens, 0.36 at 634 and 0.82 at 3932; final_norm error grows 0.6 → 7.0 across the 4K prompt. The state carries every rounding forward. Keep it fp32.
 - **4K-token prompt:** golden dumps for every layer would be 2 GB, so it saves layers 0, 3, 12 and 23 (339 MB). HF and our NumPy reference both answer its recall question correctly.
-
-## Must explain
-- Why the DeltaNet conv needs a state between calls, and how big it is:
-- Why prefill-then-decode can be required to equal recompute exactly:
-- Why a bf16 state drifts more over a long prompt than bf16 weights do:

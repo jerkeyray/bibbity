@@ -21,7 +21,7 @@ ModelState make_state(const ModelConfig& c, std::int64_t max_context) {
             kv.k = Tensor({n_blocks, c.n_kv_heads, kKvBlock, c.head_dim});
             kv.v = Tensor({n_blocks, c.n_kv_heads, kKvBlock, c.head_dim});
             kv.table.resize(static_cast<std::size_t>(n_blocks));
-            std::iota(kv.table.begin(), kv.table.end(), 0);  // identity until M13
+            std::iota(kv.table.begin(), kv.table.end(), 0);  // identity: no sharing yet
         }
     }
     return st;

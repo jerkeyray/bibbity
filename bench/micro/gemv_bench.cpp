@@ -1,7 +1,7 @@
-// M7: GEMV speed per decode weight shape, as a fraction of the measured ceilings (PR-1).
+// GEMV speed per decode weight shape, as a fraction of the measured bandwidth ceilings.
 //
 // Three versions of y = w x:
-//   Naive       ops::matvec, the M1 oracle (one dependency chain per row)
+//   Naive       ops::matvec, the reference (one dependency chain per row)
 //   Fast        ops::matvec_fast at 1, 4 and 10 threads (the "threads" arg). 4 threads mostly
 //               land on the 4 P cores (QoS user-interactive); 10 uses the E cores too
 //   Bf16        ops::matvec_bf16 at 1, 4 and 10 threads: bf16 weights (half the bytes), widened

@@ -9,7 +9,7 @@
 namespace bibbity {
 namespace {
 
-// The rules from docs/design/tensor.md, checked at compile time.
+// The ownership rules, checked at compile time.
 static_assert(!std::is_copy_constructible_v<Tensor>, "copies must not compile");
 static_assert(!std::is_copy_assignable_v<Tensor>, "copies must not compile");
 static_assert(std::is_nothrow_move_constructible_v<Tensor>, "vector<Tensor> needs noexcept move");

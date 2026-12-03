@@ -1,6 +1,6 @@
 #pragma once
 // A 2D weight matrix [rows, cols] in either of two storage formats:
-//   F32   an owned fp32 Tensor (widened at load: the M3 path, 3 GB for the model)
+//   F32   an owned fp32 Tensor (widened at load, 3 GB for the model)
 //   BF16  a pointer into the mmapped checkpoint: zero-copy, nothing read at load, 1.5 GB
 //
 // bf16 is the top 16 bits of an fp32 (same sign and exponent, 7 of 23 mantissa bits). The

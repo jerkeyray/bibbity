@@ -1,14 +1,14 @@
 #pragma once
 
-// Per-sequence generation state (FR-8):
+// Per-sequence generation state:
 //   - DeltaNet layers: the last K-1 conv inputs and the recurrent state S. Fixed size,
 //     whatever the context length.
 //   - Attention layers: a paged KV cache. Positions live in fixed-size blocks; a block
-//     table maps logical block i (positions i*B .. i*B+B-1) to a physical block. M5 uses
-//     the identity table and one sequence; M13 adds a shared pool, free list, refcounts and
-//     copy-on-write without changing how attention reads the cache (design review, D5.1).
+//     table maps logical block i (positions i*B .. i*B+B-1) to a physical block. The table
+//     is the identity today; it's there so sequences can later share blocks without
+//     changing how attention reads the cache.
 //
-// Sized from a runtime max context (FR-9), never the model's 262K.
+// Sized from a runtime max context, never the model's 262K.
 
 #include <cstdint>
 #include <vector>
@@ -19,8 +19,7 @@
 
 namespace bibbity {
 
-// Tokens per KV block. Block size is open (D13.1: 16 / 32 / 64); 16 keeps the last,
-// partly filled block small.
+// Tokens per KV block. 16 keeps the last, partly filled block small.
 inline constexpr std::int64_t kKvBlock = 16;
 
 struct DeltaNetState {
@@ -66,7 +65,7 @@ ModelState make_state(const ModelConfig& c, std::int64_t max_context);
 // Allocates; for experiments and tests, not the decode loop.
 ModelState clone_state(const ModelState& s);
 
-// Memory accounting (MR-3).
+// Memory accounting.
 struct StateBytes {
     std::int64_t kv_allocated = 0;  // whole cache, all attention layers
     std::int64_t kv_used = 0;       // positions filled so far

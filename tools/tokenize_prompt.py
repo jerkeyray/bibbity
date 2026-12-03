@@ -1,4 +1,4 @@
-"""Turn a prompt into token IDs with the pinned chat template (thinking mode off, CR-5).
+"""Turn a prompt into token IDs with the pinned chat template (thinking mode off).
 
     uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B tools/prompts/short_chat.txt
     uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --text "hello" --raw

@@ -14,7 +14,7 @@ For each prompt in tools/prompts/*.txt, writes golden/<prompt>/:
     greedy.npy                    int32 [N]           N greedy tokens generated after the prompt (--greedy N)
     manifest.json                 shapes, dtypes, sha256 of every file, versions, layer types
 
-The `*.in` / `*_in` files let each layer be tested in isolation with reference inputs (M3, M4).
+The `*.in` / `*_in` files let each layer be tested in isolation with reference inputs.
 Everything is deterministic: rerunning produces byte-identical files (check with --verify).
 
     uv run --project tools python tools/golden_dump.py models/Qwen3.5-0.8B

@@ -1,5 +1,5 @@
 #pragma once
-// A prefix cache for a hybrid model (R1, docs/design/r1-prefix-cache.md).
+// A prefix cache for a hybrid model.
 //
 // A radix tree over token ids. Each node is one edge's span of tokens [start, start + len)
 // and holds:
@@ -8,7 +8,7 @@
 //     the only places a sequence can resume, because DeltaNet state exists only where saved.
 // Shared prefixes are stored once, so the byte counts are what a real cache would hold.
 //
-// Eviction (R1 experiment 2): set_budget() caps the bytes of checkpoints. After each insert
+// Eviction: set_budget() caps the bytes of checkpoints. After each insert
 // the cache evicts checkpoints, one at a time, by the chosen rule until it fits. KV isn't
 // evicted: it's ~25x smaller per position than checkpoints are per position kept, and it
 // isn't the hybrid-specific question.
@@ -18,8 +18,7 @@
 // simulate_prefill() (model/prefix_prefill.h) gives exactly the counts a real run would, in
 // microseconds instead of minutes (checked by E2E.PrefixCacheSimulationMatchesReal).
 //
-// v1 copies KV into the tree (the engine's KVCache still owns its own blocks). Shared
-// refcounted blocks come later.
+// KV is copied into the tree; the engine's KVCache keeps its own blocks.
 
 #include <cstdint>
 #include <memory>
