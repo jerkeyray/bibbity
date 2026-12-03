@@ -1,0 +1,89 @@
+// The pieces of the lossy-checkpoint experiment that don't need the model: bf16 rounding,
+// head selection, degrading a state, and the byte count.
+
+#include <gtest/gtest.h>
+
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
+#include "loader/config.h"
+#include "research/lossy_checkpoint.h"
+#include "state/state.h"
+
+namespace bibbity {
+namespace {
+
+float from_bits(std::uint32_t b) { return std::bit_cast<float>(b); }
+
+TEST(LossyCheckpoint, RoundToBf16IsNearestTiesToEven) {
+    EXPECT_EQ(round_to_bf16(1.0f), 1.0f);  // already bf16
+    EXPECT_EQ(round_to_bf16(-2.5f), -2.5f);
+    // 1 + 2^-8 is exactly halfway between bf16 1.0 and 1 + 2^-7: ties to even (1.0).
+    EXPECT_EQ(round_to_bf16(from_bits(0x3F808000u)), 1.0f);
+    // 1 + 2^-7 + 2^-8 is halfway between an odd and an even bf16: rounds up to even.
+    EXPECT_EQ(round_to_bf16(from_bits(0x3F818000u)), from_bits(0x3F820000u));
+    // Just above halfway rounds up, just below rounds down.
+    EXPECT_EQ(round_to_bf16(from_bits(0x3F808001u)), from_bits(0x3F810000u));
+    EXPECT_EQ(round_to_bf16(from_bits(0x3F807FFFu)), 1.0f);
+    EXPECT_TRUE(std::isnan(round_to_bf16(std::numeric_limits<float>::quiet_NaN())));
+    EXPECT_EQ(round_to_bf16(std::numeric_limits<float>::infinity()),
+              std::numeric_limits<float>::infinity());
+}
+
+TEST(LossyCheckpoint, KeepLongestPicksTheLongestHorizons) {
+    const HeadHorizons h = {{1.0, 500.0}, {}, {30.0, 2.0}};  // layer 1 is attention
+    const HeadMask half = keep_longest(h, 0.5);
+    EXPECT_EQ(half[0], (std::vector<bool>{false, true}));
+    EXPECT_TRUE(half[1].empty());
+    EXPECT_EQ(half[2], (std::vector<bool>{true, false}));
+    const HeadMask none = keep_longest(h, 0.0);
+    EXPECT_EQ(none[0], (std::vector<bool>{false, false}));
+    const HeadMask all = keep_longest(h, 1.0);
+    EXPECT_EQ(all[2], (std::vector<bool>{true, true}));
+}
+
+ModelConfig tiny() {
+    ModelConfig c;
+    c.layers = {LayerType::DeltaNet, LayerType::Attention, LayerType::DeltaNet};
+    c.n_heads = 1;
+    c.n_kv_heads = 1;
+    c.head_dim = 2;
+    c.lin_k_heads = 2;
+    c.lin_v_heads = 2;
+    c.lin_k_dim = 2;
+    c.lin_v_dim = 2;
+    c.conv_kernel = 2;
+    return c;
+}
+
+TEST(LossyCheckpoint, DegradeZeroesDroppedHeadsAndRoundsKeptOnes) {
+    const ModelConfig c = tiny();
+    ModelState s = make_state(c, 4);
+    const float odd = from_bits(0x3F808001u);  // rounds to 1 + 2^-7 in bf16
+    for (std::size_t l : {std::size_t{0}, std::size_t{2}}) {
+        for (std::int64_t i = 0; i < s.delta[l].s.numel(); ++i) s.delta[l].s.data()[i] = odd;
+        for (std::int64_t i = 0; i < s.delta[l].conv.numel(); ++i) s.delta[l].conv.data()[i] = odd;
+    }
+    const HeadMask keep = {{true, false}, {}, {false, true}};
+    degrade_state(s, keep, true);
+    const float* l0 = s.delta[0].s.data();  // [2 heads, 2, 2]
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(l0[i], from_bits(0x3F810000u)) << "kept head, rounded";
+    for (int i = 4; i < 8; ++i) EXPECT_EQ(l0[i], 0.0f) << "dropped head";
+    const float* l2 = s.delta[2].s.data();
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(l2[i], 0.0f);
+    for (int i = 4; i < 8; ++i) EXPECT_EQ(l2[i], from_bits(0x3F810000u));
+    EXPECT_EQ(s.delta[0].conv.data()[0], odd) << "conv state stays exact";
+}
+
+TEST(LossyCheckpoint, BytesCountKeptHeadsAndExactConv) {
+    const ModelConfig c = tiny();  // per head 2 x 2 values; conv per layer 1 x qkv_dim
+    const HeadMask keep = {{true, false}, {}, {true, true}};
+    const std::int64_t conv = 2 * 1 * c.lin_qkv_dim() * 4;
+    EXPECT_EQ(lossy_bytes(c, keep, false), 3 * 4 * 4 + conv);
+    EXPECT_EQ(lossy_bytes(c, keep, true), 3 * 4 * 2 + conv);
+}
+
+}  // namespace
+}  // namespace bibbity

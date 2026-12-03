@@ -27,6 +27,26 @@ ModelState make_state(const ModelConfig& c, std::int64_t max_context) {
     return st;
 }
 
+ModelState clone_state(const ModelState& s) {
+    ModelState c;
+    c.pos = s.pos;
+    c.delta.resize(s.delta.size());
+    c.kv.resize(s.kv.size());
+    for (std::size_t l = 0; l < s.delta.size(); ++l) {
+        if (!s.delta[l].s.empty()) {
+            c.delta[l].conv = s.delta[l].conv.clone();
+            c.delta[l].s = s.delta[l].s.clone();
+        }
+        if (!s.kv[l].k.empty()) {
+            c.kv[l].k = s.kv[l].k.clone();
+            c.kv[l].v = s.kv[l].v.clone();
+            c.kv[l].table = s.kv[l].table;
+            c.kv[l].len = s.kv[l].len;
+        }
+    }
+    return c;
+}
+
 StateBytes state_bytes(const ModelState& s) {
     StateBytes b;
     for (const KVCache& kv : s.kv) {

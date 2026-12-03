@@ -62,6 +62,10 @@ struct ModelState {
 // positions (rounded up to whole blocks).
 ModelState make_state(const ModelConfig& c, std::int64_t max_context);
 
+// A full copy: every KV block, the block tables, every DeltaNet state, the position.
+// Allocates; for experiments and tests, not the decode loop.
+ModelState clone_state(const ModelState& s);
+
 // Memory accounting (MR-3).
 struct StateBytes {
     std::int64_t kv_allocated = 0;  // whole cache, all attention layers

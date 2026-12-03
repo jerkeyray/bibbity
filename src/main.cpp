@@ -11,6 +11,7 @@
 //   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes (M5)
 //   bibbity prefix-bench <model_dir> <ids_file>        R1: prefix-cache checkpoint policies
 //   bibbity prefix-evict <model_dir> <ids_file>        R1: eviction rules x budgets (simulated)
+//   bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  R1: drift from bf16/ragged checkpoints
 //
 // Tokenization stays in Python in v1 (FR-7):
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B prompt.txt > ids.txt
@@ -34,6 +35,7 @@
 #include "loader/safetensors.h"
 #include "model/forward.h"
 #include "model/weights.h"
+#include "research/lossy_checkpoint.h"
 #include "research/prefix_bench.h"
 #include "runtime/trace.h"
 #include "sample/sampler.h"
@@ -378,6 +380,29 @@ int cmd_prefix_evict(const std::string& dir, const std::string& ids_path) {
     return 0;
 }
 
+std::vector<std::int32_t> read_ids(const std::string& path) {
+    std::vector<std::int32_t> ids;
+    std::ifstream f(path);
+    long long id = 0;
+    while (f >> id) ids.push_back(static_cast<std::int32_t>(id));
+    return ids;
+}
+
+int cmd_lossy_ckpt(const std::string& dir, const std::string& calib_path,
+                   const std::string& eval_path) {
+    const std::vector<std::int32_t> calib = read_ids(calib_path);
+    const std::vector<std::int32_t> eval = read_ids(eval_path);
+    if (calib.empty() || eval.size() < 3232) {
+        std::fprintf(stderr, "error: need calibration ids and >= 3,232 eval ids (have %zu, %zu)\n",
+                     calib.size(), eval.size());
+        return 1;
+    }
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    run_lossy_checkpoint_sweep(m->w, m->cfg, calib, eval);
+    return 0;
+}
+
 int usage() {
     std::fprintf(stderr,
                  "usage:\n"
@@ -389,7 +414,8 @@ int usage() {
                  "  bibbity bench-decode <model_dir> [ctx ...]   (default 64 512 2048 8192)\n"
                  "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n"
                  "  bibbity prefix-bench <model_dir> <ids_file>  (ids: >= 2,600 tokens of text)\n"
-                 "  bibbity prefix-evict <model_dir> <ids_file>  (ids: >= 3,900; simulated)\n");
+                 "  bibbity prefix-evict <model_dir> <ids_file>  (ids: >= 3,900; simulated)\n"
+                 "  bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  (eval: >= 3,232 ids)\n");
     return 2;
 }
 
@@ -441,6 +467,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_generate(dir, argv[3], n, with_trace, sp);
+    }
+    if (cmd == "lossy-ckpt" && argc >= 5) {
+        return cmd_lossy_ckpt(dir, argv[3], argv[4]);
     }
     if (cmd == "prefix-evict" && argc >= 4) {
         return cmd_prefix_evict(dir, argv[3]);

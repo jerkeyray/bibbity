@@ -59,6 +59,13 @@ Metrics per policy: prefill tokens computed vs a no-cache baseline, wall time, c
 - **Mixed workload.** 48 requests interleaved at random (3 seeds): 4 five-turn chats on 2 system prompts, 8 requests on one system prompt, 10 few-shot questions, 10 one-offs.
 - Run: `bibbity prefix-evict models/Qwen3.5-0.8B <ids_file>` (needs only the config).
 
+## Experiment 3: smaller checkpoints
+- **bf16 state:** round the recurrent state to bf16 when saving (conv state stays fp32): 10.8 MB instead of 20.2. Restoring widens it back; the model then runs in fp32 as usual.
+- **Ragged:** keep the recurrent state only for the heads with the longest memory; restore the others as zero. Horizons are calibrated on real text (one text), drift measured on another: horizon = 1 / (1 − exp(mean g)), with g = log(decay) per token.
+- Measured: resume from the lossy checkpoint vs the exact one, checkpoint at positions 512 / 1,536 / 3,072, continuing 1 / 16 / 128 prompt tokens, then 32 greedy tokens. KL of the next-token distribution, top-1 agreement, greedy tokens matched.
+- Run: `bibbity lossy-ckpt models/Qwen3.5-0.8B <calib_ids> <eval_ids>`.
+- Results (`temp_docs/r1-lossy-1.md`): bf16 is essentially free (KL ≤ 3e-6, all 32 greedy tokens identical in all 9 cases). Ragged without replay fails right after the resume, even dropping only the shortest-memory 25% (KL 1.5e-2 after 1 token): a short-memory head holds the most recent tokens, which matter most next. Its error fades as new tokens arrive. Ragged needs a replay that rebuilds the dropped heads from the last few tokens.
+
 ## Later experiments (from plan.md)
 2. Ragged checkpoints: store only the long-memory heads, rebuild short-memory heads from a short replay. Approximate: measure the error.
 3. State-only fast-forward: rebuild DeltaNet state from a checkpoint without attention or the FFN.
