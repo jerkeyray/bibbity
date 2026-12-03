@@ -43,7 +43,7 @@ void forward_chunk(const ModelWeights& w, const ModelConfig& c, std::span<const 
     const TensorView y = arena.alloc({T, c.hidden});  // sublayer output
     {
         BIBBITY_TRACE("embed", T * c.hidden * 4 * 2);
-        ops::embedding(w.embed.view(), ids, h);
+        ops::embedding(w.embed, ids, h);
     }
     see(-1, "embed", h);
 
@@ -119,8 +119,12 @@ void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::i
         // Tied output layer: logits = embed · h_last. The embedding table is [vocab, hidden],
         // already the [out, in] layout matvec wants. A third of all decode bytes, so it goes
         // through the fast GEMV like every other decode-shaped product.
-        BIBBITY_TRACE("lm_head", c.vocab * c.hidden * 4);
-        ops::matvec_fast(w.embed.view(), last, logits);
+        BIBBITY_TRACE("lm_head", w.embed.bytes());
+        if (w.embed.format() == WeightFormat::BF16) {
+            ops::matvec_bf16(w.embed.bf16(), last, logits);
+        } else {
+            ops::matvec_fast(w.embed.f32(), last, logits);
+        }
     }
     ws.arena.release(mark);
 }

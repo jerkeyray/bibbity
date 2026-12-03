@@ -66,6 +66,13 @@ struct Loaded {
 };
 
 // Config + checkpoint + fp32 weights, or nullptr after printing the error.
+// BIBBITY_WEIGHTS=f32 loads the matrices widened to fp32 (3 GB, the M3 path), for
+// comparisons; the default is bf16, borrowed from the mmap.
+WeightFormat weight_format() {
+    const char* v = std::getenv("BIBBITY_WEIGHTS");
+    return v != nullptr && std::string(v) == "f32" ? WeightFormat::F32 : WeightFormat::BF16;
+}
+
 std::unique_ptr<Loaded> load_model(const std::string& dir, bool willneed) {
     Result<ModelConfig> cfg = load_config(dir);
     Result<std::string> path = cfg ? find_checkpoint(dir) : Result<std::string>(Error{cfg.error()});
@@ -78,7 +85,7 @@ std::unique_ptr<Loaded> load_model(const std::string& dir, bool willneed) {
     if (willneed) {
         st.value().file().advise_willneed();  // 2x faster cold (M3), small cost warm
     }
-    Result<ModelWeights> w = load_weights(st.value(), cfg.value());
+    Result<ModelWeights> w = load_weights(st.value(), cfg.value(), weight_format());
     if (!w) {
         std::fprintf(stderr, "error: %s\n", w.error().c_str());
         return nullptr;
@@ -108,7 +115,7 @@ int cmd_load(const std::string& dir, bool willneed) {
     const double open_ms = ms_since(t_open);
     const Faults f1 = faults_now();
     const auto t_conv = Clock::now();
-    Result<ModelWeights> w = load_weights(st.value(), cfg.value());
+    Result<ModelWeights> w = load_weights(st.value(), cfg.value(), weight_format());
     if (!w) {
         std::fprintf(stderr, "error: %s\n", w.error().c_str());
         return 1;
@@ -124,10 +131,24 @@ int cmd_load(const std::string& dir, bool willneed) {
     std::printf("load %s%s\n", path.value().c_str(), willneed ? " (MADV_WILLNEED)" : "");
     std::printf("  map + header      %8.1f ms   faults: minor %ld, major %ld\n", open_ms,
                 f1.minor - f0.minor, f1.major - f0.major);
-    std::printf("  bf16 -> fp32      %8.1f ms   faults: minor %ld, major %ld\n", conv_ms,
-                f2.minor - f1.minor, f2.major - f1.major);
-    std::printf("  total             %8.1f ms   read %.2f GB from the mapping: %.2f GB/s\n",
-                total_ms, file_gb, file_gb / (conv_ms / 1e3));
+    std::int64_t matrix_bytes = w.value().embed.bytes();
+    for (const LayerWeights& l : w.value().layers) {
+        matrix_bytes += l.mlp.gate.bytes() + l.mlp.up.bytes() + l.mlp.down.bytes();
+        if (l.type == LayerType::Attention) {
+            matrix_bytes += l.attn.q_proj.bytes() + l.attn.k_proj.bytes() +
+                            l.attn.v_proj.bytes() + l.attn.o_proj.bytes();
+        } else {
+            matrix_bytes += l.delta.in_proj_qkv.bytes() + l.delta.in_proj_z.bytes() +
+                            l.delta.in_proj_a.bytes() + l.delta.in_proj_b.bytes() +
+                            l.delta.out_proj.bytes();
+        }
+    }
+    const bool bf16 = w.value().embed.format() == WeightFormat::BF16;
+    std::printf("  weights (%s)    %8.1f ms   faults: minor %ld, major %ld\n",
+                bf16 ? "bf16" : "fp32", conv_ms, f2.minor - f1.minor, f2.major - f1.major);
+    std::printf("  total             %8.1f ms   file %.2f GB, matrices %.2f GB (%s)\n", total_ms,
+                file_gb, static_cast<double>(matrix_bytes) / 1e9,
+                bf16 ? "borrowed from the mapping" : "widened copies");
     std::printf("  peak RSS          %8.2f GB   (%zu layers)\n", rss_gb, w.value().layers.size());
     return 0;
 }
@@ -312,6 +333,7 @@ int usage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  bibbity load <model_dir> [--willneed]\n"
+                 "  (BIBBITY_WEIGHTS=f32 widens the weights to fp32; default bf16 from the mmap)\n"
                  "  bibbity generate <model_dir> <ids_file> [n] [--trace]\n"
                  "      [--temp T] [--top-k K] [--top-p P] [--presence X] [--seed S]\n"
                  "      [--recommended]\n"

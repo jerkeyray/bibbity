@@ -28,7 +28,6 @@ constexpr float kL2Eps = 1e-6f;
 void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTensorView x,
                       DeltaNetState& state, TensorView out, Arena& arena) {
     const std::int64_t T = x.shape(0);
-    const std::int64_t hidden = x.shape(1);
     const std::int64_t C = c.lin_qkv_dim();  // 6144 = q 2048 | k 2048 | v 2048
     const std::int64_t K = c.conv_kernel;    // 4
     const std::int64_t H = c.lin_v_heads;    // 16
@@ -46,13 +45,14 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
     const TensorView decay = arena.alloc({T, H});
     {
         // The four input projections all read x: qkv, z (output gate), b (beta), a (decay).
-        BIBBITY_TRACE("dnet.in_proj", (C + H * Dv + 2 * H) * hidden * 4);
+        BIBBITY_TRACE("dnet.in_proj", w.in_proj_qkv.bytes() + w.in_proj_z.bytes() +
+                                           w.in_proj_a.bytes() + w.in_proj_b.bytes());
         std::memcpy(xc.data(), state.conv.data(),
                     static_cast<std::size_t>((K - 1) * C) * sizeof(float));
-        ops::linear(x, w.in_proj_qkv.view(), xc.slice(K - 1, K - 1 + T));
-        ops::linear(x, w.in_proj_z.view(), z);
-        ops::linear(x, w.in_proj_b.view(), beta);
-        ops::linear(x, w.in_proj_a.view(), decay);
+        ops::linear(x, w.in_proj_qkv, xc.slice(K - 1, K - 1 + T));
+        ops::linear(x, w.in_proj_z, z);
+        ops::linear(x, w.in_proj_b, beta);
+        ops::linear(x, w.in_proj_a, decay);
     }
     {
         BIBBITY_TRACE("dnet.conv", (2 * (K - 1 + T) * C + C * K) * 4);
@@ -146,12 +146,12 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
 
     // 4. Gated output norm per head: rmsnorm(o) * w (plain weight) * silu(z), then out_proj.
     {
-        BIBBITY_TRACE("dnet.out_proj", hidden * H * Dv * 4);
+        BIBBITY_TRACE("dnet.out_proj", w.out_proj.bytes());
         ops::rmsnorm(o, w.norm.view(), c.rms_eps, o);
         ops::silu(z, z);
         const TensorView o_flat(o.data(), 2, {T, H * Dv, 0, 0}, {H * Dv, 1, 0, 0});
         ops::mul(o_flat, z, o_flat);
-        ops::linear(o_flat, w.out_proj.view(), out);
+        ops::linear(o_flat, w.out_proj, out);
     }
     arena.release(mark);
 }

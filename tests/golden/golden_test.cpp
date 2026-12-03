@@ -199,7 +199,7 @@ void layers_test(const std::string& name) {
     std::iota(positions.begin(), positions.end(), 0);
 
     Tensor x({T, c.hidden});
-    ops::embedding(m->w.embed.view(), ids, x.view());
+    ops::embedding(m->w.embed, ids, x.view());
     ASSERT_EQ(compare(x.view(), G.load("embed")).max_abs, 0.0) << "embedding must be exact";
 
     Tensor out({T, c.hidden});
@@ -379,6 +379,40 @@ TEST(E2E, ChunkedPrefillEqualsOneChunk) {
     }
     for (std::int64_t i = 0; i < c.vocab; ++i) {
         ASSERT_EQ(a.data()[i], b.data()[i]) << "logit " << i;
+    }
+}
+
+// The bf16 model (weights borrowed from the mmap) against the fp32 model (widened at load):
+// bf16 widens to fp32 exactly and every bf16 kernel keeps the fp32 kernels' summation order,
+// so prefill and decode logits must be equal bit for bit. Loads a second, fp32 copy (3 GB).
+TEST(E2E, Bf16EqualsFp32) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    ASSERT_EQ(m->w.embed.format(), WeightFormat::BF16) << "the shared model should load bf16";
+    Result<ModelWeights> f32 = load_weights(m->st, c, WeightFormat::F32);
+    ASSERT_TRUE(f32.ok()) << f32.error();
+    ASSERT_EQ(f32.value().embed.format(), WeightFormat::F32);
+
+    Golden G("short_chat");
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const auto ctx = static_cast<std::int64_t>(ids.size()) + 4;
+    ModelState sa = make_state(c, ctx);
+    ModelState sb = make_state(c, ctx);
+    Workspace ws = make_workspace(c, kDefaultChunk, ctx);
+    Tensor a({c.vocab});
+    Tensor b({c.vocab});
+    std::vector<std::int32_t> step(ids);
+    for (int i = 0; i < 5; ++i) {  // the prefill, then 4 decode steps
+        forward(m->w, c, step, sa, ws, a.view());
+        forward(f32.value(), c, step, sb, ws, b.view());
+        for (std::int64_t v = 0; v < c.vocab; ++v) {
+            ASSERT_EQ(a.data()[v], b.data()[v]) << "step " << i << ", logit " << v;
+        }
+        step = {argmax(a.view())};
     }
 }
 

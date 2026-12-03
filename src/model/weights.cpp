@@ -1,5 +1,6 @@
 #include "model/weights.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <initializer_list>
 #include <utility>
@@ -13,7 +14,26 @@ constexpr const char* kPrefix = "model.language_model.";
 // Loads into `dst` and records the first error. Keeps each weight to one line below.
 class Loader {
   public:
-    Loader(const Safetensors& st) : st_(st) {}
+    Loader(const Safetensors& st, WeightFormat format) : st_(st), format_(format) {}
+
+    // A 2D matrix. bf16 in the checkpoint + BF16 format: borrow the mapped bytes. Otherwise
+    // widen to an owned fp32 Tensor.
+    void get(Weight& dst, const std::string& name, std::int64_t rows, std::int64_t cols) {
+        if (!error_.empty()) return;
+        const TensorInfo* info = st_.find(kPrefix + name);
+        const bool borrow = format_ == WeightFormat::BF16 && info != nullptr &&
+                            info->dtype == DType::BF16 && info->shape.size() == 2 &&
+                            info->shape[0] == rows && info->shape[1] == cols &&
+                            reinterpret_cast<std::uintptr_t>(info->data.data()) % 2 == 0;
+        if (borrow) {
+            dst = Weight::bf16(reinterpret_cast<const std::uint16_t*>(info->data.data()), rows,
+                               cols);
+            return;
+        }
+        Tensor t;
+        get(t, name, {rows, cols});
+        if (error_.empty()) dst = Weight::f32(std::move(t));
+    }
 
     void get(Tensor& dst, const std::string& name, std::initializer_list<std::int64_t> shape,
              std::initializer_list<std::int64_t> as_shape = {}) {
@@ -34,15 +54,16 @@ class Loader {
 
   private:
     const Safetensors& st_;
+    WeightFormat format_;
     std::string error_;
 };
 
 }  // namespace
 
-Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c) {
-    Loader L(st);
+Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c, WeightFormat format) {
+    Loader L(st, format);
     ModelWeights w;
-    L.get(w.embed, "embed_tokens.weight", {c.vocab, c.hidden});
+    L.get(w.embed, "embed_tokens.weight", c.vocab, c.hidden);
     L.get(w.final_norm, "norm.weight", {c.hidden});
 
     w.layers.resize(static_cast<std::size_t>(c.n_layers()));
@@ -52,33 +73,33 @@ Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c) {
         const std::string p = "layers." + std::to_string(i) + ".";
         L.get(lw.input_norm, p + "input_layernorm.weight", {c.hidden});
         L.get(lw.post_norm, p + "post_attention_layernorm.weight", {c.hidden});
-        L.get(lw.mlp.gate, p + "mlp.gate_proj.weight", {c.intermediate, c.hidden});
-        L.get(lw.mlp.up, p + "mlp.up_proj.weight", {c.intermediate, c.hidden});
-        L.get(lw.mlp.down, p + "mlp.down_proj.weight", {c.hidden, c.intermediate});
+        L.get(lw.mlp.gate, p + "mlp.gate_proj.weight", c.intermediate, c.hidden);
+        L.get(lw.mlp.up, p + "mlp.up_proj.weight", c.intermediate, c.hidden);
+        L.get(lw.mlp.down, p + "mlp.down_proj.weight", c.hidden, c.intermediate);
 
         if (lw.type == LayerType::Attention) {
             const std::string a = p + "self_attn.";
             AttentionWeights& at = lw.attn;
-            L.get(at.q_proj, a + "q_proj.weight", {c.q_proj_rows(), c.hidden});
-            L.get(at.k_proj, a + "k_proj.weight", {c.kv_dim(), c.hidden});
-            L.get(at.v_proj, a + "v_proj.weight", {c.kv_dim(), c.hidden});
-            L.get(at.o_proj, a + "o_proj.weight", {c.hidden, c.attn_out_dim()});
+            L.get(at.q_proj, a + "q_proj.weight", c.q_proj_rows(), c.hidden);
+            L.get(at.k_proj, a + "k_proj.weight", c.kv_dim(), c.hidden);
+            L.get(at.v_proj, a + "v_proj.weight", c.kv_dim(), c.hidden);
+            L.get(at.o_proj, a + "o_proj.weight", c.hidden, c.attn_out_dim());
             L.get(at.q_norm, a + "q_norm.weight", {c.head_dim});
             L.get(at.k_norm, a + "k_norm.weight", {c.head_dim});
         } else {
             const std::string d = p + "linear_attn.";
             DeltaNetWeights& dn = lw.delta;
-            L.get(dn.in_proj_qkv, d + "in_proj_qkv.weight", {c.lin_qkv_dim(), c.hidden});
-            L.get(dn.in_proj_z, d + "in_proj_z.weight", {c.lin_v_total(), c.hidden});
-            L.get(dn.in_proj_a, d + "in_proj_a.weight", {c.lin_v_heads, c.hidden});
-            L.get(dn.in_proj_b, d + "in_proj_b.weight", {c.lin_v_heads, c.hidden});
+            L.get(dn.in_proj_qkv, d + "in_proj_qkv.weight", c.lin_qkv_dim(), c.hidden);
+            L.get(dn.in_proj_z, d + "in_proj_z.weight", c.lin_v_total(), c.hidden);
+            L.get(dn.in_proj_a, d + "in_proj_a.weight", c.lin_v_heads, c.hidden);
+            L.get(dn.in_proj_b, d + "in_proj_b.weight", c.lin_v_heads, c.hidden);
             // Depthwise conv weight is stored [C, 1, K]; the middle 1 is in_channels / groups.
             L.get(dn.conv, d + "conv1d.weight", {c.lin_qkv_dim(), 1, c.conv_kernel},
                   {c.lin_qkv_dim(), c.conv_kernel});
             L.get(dn.dt_bias, d + "dt_bias", {c.lin_v_heads});
             L.get(dn.a_log, d + "A_log", {c.lin_v_heads});
             L.get(dn.norm, d + "norm.weight", {c.lin_v_dim});
-            L.get(dn.out_proj, d + "out_proj.weight", {c.hidden, c.lin_v_total()});
+            L.get(dn.out_proj, d + "out_proj.weight", c.hidden, c.lin_v_total());
         }
     }
     if (!L.error().empty()) {

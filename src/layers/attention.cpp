@@ -26,7 +26,6 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
                        std::span<const std::int64_t> positions, KVCache& cache, TensorView out,
                        Arena& arena) {
     const std::int64_t T = x.shape(0);
-    const std::int64_t hidden = x.shape(1);
     const std::int64_t H = c.n_heads;      // 8 query heads
     const std::int64_t KV = c.n_kv_heads;  // 2 key/value heads
     const std::int64_t D = c.head_dim;     // 256
@@ -44,10 +43,10 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
     const TensorView k_new = arena.alloc({T, KV * D});
     const TensorView v_new = arena.alloc({T, KV * D});
     {
-        BIBBITY_TRACE("attn.qkv_proj", (H * 2 * D + 2 * KV * D) * hidden * 4);
-        ops::linear(x, w.q_proj.view(), qg);
-        ops::linear(x, w.k_proj.view(), k_new);
-        ops::linear(x, w.v_proj.view(), v_new);
+        BIBBITY_TRACE("attn.qkv_proj", w.q_proj.bytes() + w.k_proj.bytes() + w.v_proj.bytes());
+        ops::linear(x, w.q_proj, qg);
+        ops::linear(x, w.k_proj, k_new);
+        ops::linear(x, w.v_proj, v_new);
     }
     const TensorView q = arena.alloc({T, H, D});
     const TensorView gate = arena.alloc({T, H * D});
@@ -121,10 +120,10 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
 
     // 5. Output gate, then o_proj.
     {
-        BIBBITY_TRACE("attn.o_proj", hidden * H * D * 4);
+        BIBBITY_TRACE("attn.o_proj", w.o_proj.bytes());
         ops::sigmoid(gate, gate);
         ops::mul(o, gate, o);
-        ops::linear(o, w.o_proj.view(), out);
+        ops::linear(o, w.o_proj, out);
     }
     arena.release(mark);
 }
