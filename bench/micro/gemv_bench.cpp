@@ -2,7 +2,8 @@
 //
 // Three versions of y = w x:
 //   Naive       ops::matvec, the M1 oracle (one dependency chain per row)
-//   Fast        ops::matvec_fast, the user's kernel (forwards to Naive until it lands)
+//   Fast        ops::matvec_fast at 1, 4 and 10 threads (the "threads" arg). 4 threads mostly
+//               land on the 4 P cores (QoS user-interactive); 10 uses the E cores too
 //   Accelerate  cblas_sgemv, Apple's library, as an outside reference line. It may use more
 //               than one core and Apple's matrix hardware, so read it as "what's possible
 //               on this machine", not a like-for-like single-thread number.
@@ -32,6 +33,7 @@
 
 #include "ops/ops.h"
 #include "runtime/tensor.h"
+#include "sched/thread_pool.h"
 
 namespace {
 
@@ -66,6 +68,7 @@ void BM_Gemv(benchmark::State& state) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     const std::int64_t n = state.range(0);
     const std::int64_t k = state.range(1);
+    if constexpr (impl == Impl::Fast) sched::set_threads(static_cast<int>(state.range(2)));
     Weights w(n, k);
     std::size_t next = 0;
     for (auto _ : state) {
@@ -92,22 +95,35 @@ void BM_Gemv(benchmark::State& state) {
 }
 
 // Every decode weight shape [out, in], biggest share of decode time first.
+constexpr std::int64_t kShapes[][2] = {
+    {248320, 1024},  // lm_head (tied embedding), 1 GB
+    {3584, 1024},    // ffn gate, up
+    {6144, 1024},    // deltanet in_proj_qkv
+    {1024, 3584},    // ffn down
+    {2048, 1024},    // deltanet in_proj_z
+    {1024, 2048},    // deltanet out_proj, attention o_proj
+    {4096, 1024},    // attention q_proj
+    {512, 1024},     // attention k_proj, v_proj
+    {16, 1024},      // deltanet in_proj_a, in_proj_b
+};
+
 void shapes(benchmark::internal::Benchmark* b) {
     b->ArgNames({"n", "k"});
-    b->Args({248320, 1024});  // lm_head (tied embedding), 1 GB
-    b->Args({3584, 1024});    // ffn gate, up
-    b->Args({6144, 1024});    // deltanet in_proj_qkv
-    b->Args({1024, 3584});    // ffn down
-    b->Args({2048, 1024});    // deltanet in_proj_z
-    b->Args({1024, 2048});    // deltanet out_proj, attention o_proj
-    b->Args({4096, 1024});    // attention q_proj
-    b->Args({512, 1024});     // attention k_proj, v_proj
-    b->Args({16, 1024});      // deltanet in_proj_a, in_proj_b
+    for (const auto& s : kShapes) b->Args({s[0], s[1]});
     b->Unit(benchmark::kMicrosecond);
 }
 
+void shapes_threads(benchmark::internal::Benchmark* b) {
+    b->ArgNames({"n", "k", "threads"});
+    for (const auto& s : kShapes) {
+        for (std::int64_t t : {1, 4, 10}) b->Args({s[0], s[1], t});
+    }
+    b->Unit(benchmark::kMicrosecond);
+    b->UseRealTime();  // wall time: CPU time only counts the calling thread
+}
+
 BENCHMARK(BM_Gemv<Impl::Naive>)->Name("Gemv/Naive")->Apply(shapes);
-BENCHMARK(BM_Gemv<Impl::Fast>)->Name("Gemv/Fast")->Apply(shapes);
+BENCHMARK(BM_Gemv<Impl::Fast>)->Name("Gemv/Fast")->Apply(shapes_threads);
 BENCHMARK(BM_Gemv<Impl::Accelerate>)->Name("Gemv/Accelerate")->Apply(shapes);
 
 }  // namespace
