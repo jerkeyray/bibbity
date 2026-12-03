@@ -49,6 +49,16 @@ Shared-prefix lengths in the workloads are deliberately not multiples of any gri
 
 Metrics per policy: prefill tokens computed vs a no-cache baseline, wall time, cache bytes (KV + checkpoints), tokens wasted (`m - c`), and reuse per MB.
 
+## Experiment 2: eviction under a checkpoint budget
+- The cache caps checkpoint bytes; after each insert it evicts one checkpoint at a time until it fits. KV isn't evicted (24 KiB per position vs 20.2 MB per checkpoint; not the hybrid-specific question).
+- Rules:
+  - **LRU:** least recently created or resumed from.
+  - **LFU:** fewest resumes, then least recent.
+  - **utility:** lowest `gap × (1 + resumes) / (1 + age)`, where `gap` is how many tokens this checkpoint saves over falling back to the nearest checkpoint above it on the same path, and `age` is requests since it was last used. Tokens saved per use, times how often it's used, discounted by staleness.
+- **Simulation.** Token counts depend only on which checkpoints exist, so a metadata-only cache (`PrefixCache::Storage::MetadataOnly`) driven by `simulate_prefill` gives the exact counts a real run would, with no model: the whole sweep takes 0.5 s. `plan_prefill` is shared by the real and simulated runners, and `E2E.PrefixCacheSimulationMatchesReal` checks they agree request by request, evictions included.
+- **Mixed workload.** 48 requests interleaved at random (3 seeds): 4 five-turn chats on 2 system prompts, 8 requests on one system prompt, 10 few-shot questions, 10 one-offs.
+- Run: `bibbity prefix-evict models/Qwen3.5-0.8B <ids_file>` (needs only the config).
+
 ## Later experiments (from plan.md)
 2. Ragged checkpoints: store only the long-memory heads, rebuild short-memory heads from a short replay. Approximate: measure the error.
 3. State-only fast-forward: rebuild DeltaNet state from a checkpoint without attention or the FFN.

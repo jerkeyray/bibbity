@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "loader/config.h"
+#include "model/prefix_prefill.h"
 #include "state/checkpoint.h"
 #include "state/prefix_cache.h"
 #include "state/state.h"
@@ -60,12 +61,12 @@ void add(PrefixCache& cache, const ModelConfig& c, const std::vector<std::int32_
         ckpts.push_back(save_checkpoint(s));
     }
     fake_forward(toks, static_cast<std::int64_t>(toks.size()), s);
-    cache.insert(toks, s, std::move(ckpts));
+    cache.insert(toks, &s, std::move(ckpts));
 }
 
 // Restore `toks` from the cache and check it equals running the fake forward to the resume
 // point from scratch, value for value.
-void expect_restores(const PrefixCache& cache, const ModelConfig& c,
+void expect_restores(PrefixCache& cache, const ModelConfig& c,
                      const std::vector<std::int32_t>& toks, std::int64_t want_matched,
                      std::int64_t want_resume) {
     const PrefixCache::Hit hit = cache.lookup(toks);
@@ -140,6 +141,132 @@ TEST(PrefixCache, InsertingAPrefixOfACachedSequenceAddsNoTokens) {
     EXPECT_EQ(cache.checkpoints(), 2);
     expect_restores(cache, c, {1, 2, 3, 9}, 3, 3);
     expect_restores(cache, c, {1, 2, 3, 4, 5, 6, 0}, 6, 6);
+}
+
+
+// ---- Eviction (metadata-only cache driven by simulate_prefill, end-of-prompt checkpoints) ----
+
+std::vector<std::int32_t> seq(std::int32_t first, std::int32_t len) {
+    std::vector<std::int32_t> v;
+    for (std::int32_t i = 0; i < len; ++i) v.push_back(first + i);
+    return v;
+}
+
+std::vector<std::int32_t> plus(std::vector<std::int32_t> v, std::int32_t tok) {
+    v.push_back(tok);
+    return v;
+}
+
+// a5 (resumed once), a6, b5, then c5 arrives with room for 2: LRU drops the old-but-used a5,
+// LFU drops the never-used b5.
+void run_lru_lfu_sequence(PrefixCache& cache) {
+    const CheckpointPolicy end{0, true, false};
+    simulate_prefill(cache, end, seq(1, 5));            // t0: a5
+    simulate_prefill(cache, end, plus(seq(1, 5), 6));   // t1: resumes a5 (1 hit), saves a6
+    simulate_prefill(cache, end, seq(100, 5));          // t2: b5; 3 > 2 evicts a6 (both rules)
+    simulate_prefill(cache, end, seq(200, 5));          // t3: c5; 3 > 2 evicts a5 or b5
+}
+
+TEST(PrefixCacheEviction, LruDropsTheStalestEvenIfUsed) {
+    const ModelConfig c = tiny_config();
+    PrefixCache cache(c, PrefixCache::Storage::MetadataOnly);
+    cache.set_budget(2 * cache.checkpoint_size(), Eviction::LRU);
+    run_lru_lfu_sequence(cache);
+    EXPECT_EQ(cache.checkpoints(), 2);
+    EXPECT_EQ(cache.evictions(), 2);
+    EXPECT_EQ(cache.lookup(plus(seq(1, 5), 9)).resume, 0);    // a5 gone
+    EXPECT_EQ(cache.lookup(plus(seq(100, 5), 9)).resume, 5);  // b5 kept
+    EXPECT_EQ(cache.lookup(plus(seq(200, 5), 9)).resume, 5);  // c5 kept
+}
+
+TEST(PrefixCacheEviction, LfuKeepsTheOneThatWasUsed) {
+    const ModelConfig c = tiny_config();
+    PrefixCache cache(c, PrefixCache::Storage::MetadataOnly);
+    cache.set_budget(2 * cache.checkpoint_size(), Eviction::LFU);
+    run_lru_lfu_sequence(cache);
+    EXPECT_EQ(cache.checkpoints(), 2);
+    EXPECT_EQ(cache.lookup(plus(seq(1, 5), 9)).resume, 5);    // a5 kept (1 hit)
+    EXPECT_EQ(cache.lookup(plus(seq(100, 5), 9)).resume, 0);  // b5 gone
+    EXPECT_EQ(cache.lookup(plus(seq(200, 5), 9)).resume, 5);
+}
+
+// Same hits, but one checkpoint saves 50 tokens and the other 5: utility keeps the 50 even
+// though it's older; LRU keeps the newer 5.
+TEST(PrefixCacheEviction, UtilityWeighsTheTokensACheckpointSaves) {
+    const ModelConfig c = tiny_config();
+    const CheckpointPolicy end{0, true, false};
+    for (Eviction rule : {Eviction::Utility, Eviction::LRU}) {
+        SCOPED_TRACE(eviction_name(rule));
+        PrefixCache cache(c, PrefixCache::Storage::MetadataOnly);
+        cache.set_budget(cache.checkpoint_size(), rule);
+        simulate_prefill(cache, end, seq(1, 50));
+        simulate_prefill(cache, end, seq(100, 5));
+        const bool kept_long = cache.lookup(plus(seq(1, 50), 0)).resume == 50;
+        const bool kept_short = cache.lookup(plus(seq(100, 5), 0)).resume == 5;
+        EXPECT_EQ(kept_long, rule == Eviction::Utility);
+        EXPECT_EQ(kept_short, rule == Eviction::LRU);
+    }
+}
+
+// The gap is measured from the nearest checkpoint above on the same path: a checkpoint 2
+// tokens past another saves only 2 tokens, so utility drops it before an equally fresh one
+// that saves 30.
+TEST(PrefixCacheEviction, UtilityGapIsFromTheCheckpointAbove) {
+    const ModelConfig c = tiny_config();
+    PrefixCache cache(c, PrefixCache::Storage::MetadataOnly);
+    cache.set_budget(2 * cache.checkpoint_size(), Eviction::Utility);
+    const CheckpointPolicy end{0, true, false};
+    simulate_prefill(cache, end, seq(1, 30));           // 30, gap 30
+    simulate_prefill(cache, end, plus(seq(1, 30), 31)); // resumes 30 (hit), saves 31: gap 1
+    simulate_prefill(cache, end, seq(100, 30));         // gap 30; one must go: the gap-1 one
+    EXPECT_EQ(cache.lookup(plus(plus(seq(1, 30), 31), 0)).resume, 30);
+    EXPECT_EQ(cache.lookup(plus(seq(100, 30), 0)).resume, 30);
+}
+
+TEST(PrefixCacheEviction, NeverExceedsTheBudget) {
+    const ModelConfig c = tiny_config();
+    for (Eviction rule : {Eviction::LRU, Eviction::LFU, Eviction::Utility}) {
+        SCOPED_TRACE(eviction_name(rule));
+        PrefixCache cache(c, PrefixCache::Storage::MetadataOnly);
+        cache.set_budget(3 * cache.checkpoint_size(), rule);
+        const CheckpointPolicy pol{4, true, true};
+        for (std::int32_t r = 0; r < 40; ++r) {
+            // shared prefixes of a few kinds, with different tails and lengths
+            std::vector<std::int32_t> t = seq(1000 * (r % 3), 10 + r % 7);
+            t.push_back(5000 + r);
+            simulate_prefill(cache, pol, t);
+            ASSERT_LE(cache.checkpoint_bytes(), 3 * cache.checkpoint_size()) << "request " << r;
+        }
+        EXPECT_GT(cache.evictions(), 0);
+    }
+}
+
+// Without a budget, a metadata-only cache makes the same decisions as one holding data.
+TEST(PrefixCacheEviction, MetadataOnlyMatchesDataTree) {
+    const ModelConfig c = tiny_config();
+    PrefixCache data(c);
+    PrefixCache meta(c, PrefixCache::Storage::MetadataOnly);
+    add(data, c, {1, 2, 3, 4, 5, 6}, {2, 4, 6});
+    add(data, c, {1, 2, 3, 7, 8}, {2, 4, 5});
+    for (const auto& [toks, at] : std::vector<std::pair<std::vector<std::int32_t>,
+                                                        std::vector<std::int64_t>>>{
+             {{1, 2, 3, 4, 5, 6}, {2, 4, 6}}, {{1, 2, 3, 7, 8}, {2, 4, 5}}}) {
+        std::vector<StateCheckpoint> ck;
+        for (std::int64_t p : at) {
+            StateCheckpoint s;
+            s.pos = p;
+            ck.push_back(std::move(s));
+        }
+        meta.insert(toks, nullptr, std::move(ck));
+    }
+    EXPECT_EQ(meta.tokens(), data.tokens());
+    EXPECT_EQ(meta.checkpoints(), data.checkpoints());
+    EXPECT_EQ(meta.checkpoint_bytes(), data.checkpoint_bytes());
+    for (const auto& q : std::vector<std::vector<std::int32_t>>{
+             {1, 2, 3, 7, 8, 9}, {1, 2, 3, 7, 9}, {1, 2, 3, 4, 5, 9}, {1, 2, 3, 9}, {9}}) {
+        EXPECT_EQ(meta.lookup(q).resume, data.lookup(q).resume);
+        EXPECT_EQ(meta.lookup(q).matched, data.lookup(q).matched);
+    }
 }
 
 }  // namespace

@@ -7,10 +7,41 @@
 
 namespace bibbity {
 
-PrefixCache::PrefixCache(const ModelConfig& c) : kv_heads_(c.n_kv_heads), head_dim_(c.head_dim) {
-    for (std::int64_t l = 0; l < c.n_layers(); ++l) {
-        if (c.layers[static_cast<std::size_t>(l)] == LayerType::Attention) attn_.push_back(l);
+const char* eviction_name(Eviction e) {
+    switch (e) {
+        case Eviction::None:
+            return "none";
+        case Eviction::LRU:
+            return "LRU";
+        case Eviction::LFU:
+            return "LFU";
+        case Eviction::Utility:
+            return "utility";
     }
+    return "?";
+}
+
+PrefixCache::PrefixCache(const ModelConfig& c, Storage storage)
+    : storage_(storage), kv_heads_(c.n_kv_heads), head_dim_(c.head_dim) {
+    std::int64_t n_delta = 0;
+    for (std::int64_t l = 0; l < c.n_layers(); ++l) {
+        if (c.layers[static_cast<std::size_t>(l)] == LayerType::Attention) {
+            attn_.push_back(l);
+        } else {
+            ++n_delta;
+        }
+    }
+    // Same as StateCheckpoint::bytes(): recurrent state + conv state, fp32, per DeltaNet layer.
+    checkpoint_size_ = n_delta *
+                       (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim +
+                        (c.conv_kernel - 1) * c.lin_qkv_dim()) *
+                       4;
+}
+
+void PrefixCache::set_budget(std::int64_t bytes, Eviction rule) {
+    budget_ = rule == Eviction::None ? 0 : bytes;
+    rule_ = rule;
+    evict_to_budget();
 }
 
 PrefixCache::Node* PrefixCache::kid_starting_with(const Node& n, std::int32_t tok) const {
@@ -21,16 +52,17 @@ PrefixCache::Node* PrefixCache::kid_starting_with(const Node& n, std::int32_t to
 }
 
 // A node for tokens [start, start + toks.size()), with KV copied from `s` (which must have
-// those positions filled).
+// those positions filled) unless the cache is metadata-only.
 std::unique_ptr<PrefixCache::Node> PrefixCache::make_node(std::span<const std::int32_t> toks,
                                                           std::int64_t start,
-                                                          const ModelState& s) const {
+                                                          const ModelState* s) const {
     auto n = std::make_unique<Node>();
     n->toks.assign(toks.begin(), toks.end());
     n->start = start;
+    if (storage_ == Storage::MetadataOnly) return n;
     const std::int64_t len = n->len();
     for (const std::int64_t l : attn_) {
-        const KVCache& kv = s.kv[static_cast<std::size_t>(l)];
+        const KVCache& kv = s->kv[static_cast<std::size_t>(l)];
         BIBBITY_CHECK(kv.len >= start + len, "PrefixCache: state doesn't cover the tokens");
         Tensor k({len, kv_heads_, head_dim_});
         Tensor v({len, kv_heads_, head_dim_});
@@ -68,7 +100,7 @@ void PrefixCache::split(Node& n, std::int64_t at) {
     }
     const std::int64_t cut = n.start + at;  // checkpoints at pos <= cut stay with the head
     auto first_tail = std::find_if(n.ckpts.begin(), n.ckpts.end(),
-                                   [&](const StateCheckpoint& c) { return c.pos > cut; });
+                                   [&](const Entry& e) { return e.ckpt.pos > cut; });
     for (auto it = first_tail; it != n.ckpts.end(); ++it) tail->ckpts.push_back(std::move(*it));
     n.ckpts.erase(first_tail, n.ckpts.end());
     tail->kids = std::move(n.kids);
@@ -90,8 +122,9 @@ PrefixCache::Hit PrefixCache::lookup(std::span<const std::int32_t> tokens) const
                                                     tokens[static_cast<std::size_t>(pos + i)]) {
             ++i;
         }
-        for (const StateCheckpoint& c : kid->ckpts) {
-            if (c.pos <= pos + i && c.pos < n) hit.resume = std::max(hit.resume, c.pos);
+        for (const Entry& e : kid->ckpts) {
+            const std::int64_t p = e.ckpt.pos;
+            if (p <= pos + i && p < n) hit.resume = std::max(hit.resume, p);
         }
         pos += i;
         if (i < kid->len()) break;
@@ -101,11 +134,39 @@ PrefixCache::Hit PrefixCache::lookup(std::span<const std::int32_t> tokens) const
     return hit;
 }
 
-void PrefixCache::restore(std::span<const std::int32_t> tokens, const Hit& hit,
-                          ModelState& s) const {
+// The entry at `pos` on the path of `tokens`, or nullptr.
+PrefixCache::Entry* PrefixCache::find_entry(std::span<const std::int32_t> tokens,
+                                            std::int64_t pos) {
+    Node* node = &root_;
+    std::int64_t p = 0;
+    while (p < pos) {
+        Node* kid = kid_starting_with(*node, tokens[static_cast<std::size_t>(p)]);
+        if (kid == nullptr) return nullptr;
+        if (pos <= kid->end()) {
+            for (Entry& e : kid->ckpts) {
+                if (e.ckpt.pos == pos) return &e;
+            }
+            return nullptr;
+        }
+        p = kid->end();
+        node = kid;
+    }
+    return nullptr;
+}
+
+void PrefixCache::mark_used(std::span<const std::int32_t> tokens, const Hit& hit) {
     if (hit.resume == 0) return;
+    Entry* e = find_entry(tokens, hit.resume);
+    BIBBITY_CHECK(e != nullptr, "PrefixCache: no checkpoint at the resume point");
+    e->hits += 1;
+    e->last_used = clock_;
+}
+
+void PrefixCache::restore(std::span<const std::int32_t> tokens, const Hit& hit,
+                          ModelState& s) {
+    if (hit.resume == 0) return;
+    BIBBITY_CHECK(storage_ == Storage::Data, "PrefixCache::restore: metadata-only cache");
     BIBBITY_CHECK(s.pos == 0, "PrefixCache::restore: needs a fresh state");
-    const StateCheckpoint* ckpt = nullptr;
     const Node* node = &root_;
     std::int64_t pos = 0;
     while (pos < hit.resume) {
@@ -123,21 +184,24 @@ void PrefixCache::restore(std::span<const std::int32_t> tokens, const Hit& hit,
                 }
             }
         }
-        for (const StateCheckpoint& c : kid->ckpts) {
-            if (c.pos == hit.resume) ckpt = &c;
-        }
         pos += take;
         node = kid;
     }
-    BIBBITY_CHECK(ckpt != nullptr, "PrefixCache::restore: no checkpoint at the resume point");
-    restore_checkpoint(*ckpt, s);
+    Entry* e = find_entry(tokens, hit.resume);
+    BIBBITY_CHECK(e != nullptr, "PrefixCache::restore: no checkpoint at the resume point");
+    restore_checkpoint(e->ckpt, s);
     for (const std::int64_t l : attn_) s.kv[static_cast<std::size_t>(l)].len = hit.resume;
+    e->hits += 1;
+    e->last_used = clock_;
 }
 
-void PrefixCache::insert(std::span<const std::int32_t> tokens, const ModelState& s,
+void PrefixCache::insert(std::span<const std::int32_t> tokens, const ModelState* s,
                          std::vector<StateCheckpoint> ckpts) {
     const auto n = static_cast<std::int64_t>(tokens.size());
-    BIBBITY_CHECK(s.pos == n, "PrefixCache::insert: state must have processed every token");
+    if (storage_ == Storage::Data) {
+        BIBBITY_CHECK(s != nullptr && s->pos == n,
+                      "PrefixCache::insert: state must have processed every token");
+    }
 
     // 1. Make the path for `tokens` exist, sharing what's there.
     Node* node = &root_;
@@ -179,13 +243,77 @@ void PrefixCache::insert(std::span<const std::int32_t> tokens, const ModelState&
             if (c.pos <= kid->end()) {
                 auto it = std::lower_bound(
                     kid->ckpts.begin(), kid->ckpts.end(), c.pos,
-                    [](const StateCheckpoint& a, std::int64_t q) { return a.pos < q; });
-                if (it == kid->ckpts.end() || it->pos != c.pos) kid->ckpts.insert(it, std::move(c));
+                    [](const Entry& a, std::int64_t q) { return a.ckpt.pos < q; });
+                if (it == kid->ckpts.end() || it->ckpt.pos != c.pos) {
+                    kid->ckpts.insert(it, Entry{std::move(c), clock_, 0});
+                }
                 break;
             }
             p = kid->end();
             at = kid;
         }
+    }
+    evict_to_budget();
+    ++clock_;
+}
+
+// Evict one checkpoint at a time until the checkpoints fit the budget. Each pass scans the
+// whole tree (fine at experiment scale), carrying the position of the nearest checkpoint
+// above each one on its path: the "gap" a checkpoint saves over falling back to that one.
+void PrefixCache::evict_to_budget() {
+    if (rule_ == Eviction::None || budget_ <= 0) return;
+    while (checkpoint_bytes() > budget_ && checkpoints() > 0) {
+        Node* victim_node = nullptr;
+        std::size_t victim_idx = 0;
+        double best_score = 0.0;
+        std::uint64_t best_used = 0;
+        std::int64_t best_hits = 0;
+        auto consider = [&](Node& node, std::size_t i, std::int64_t prev_pos) {
+            const Entry& e = node.ckpts[i];
+            const auto gap = static_cast<double>(e.ckpt.pos - prev_pos);
+            const auto age = static_cast<double>(clock_ - e.last_used);
+            const double score = gap * (1.0 + static_cast<double>(e.hits)) / (1.0 + age);
+            bool better = victim_node == nullptr;
+            if (!better) {
+                switch (rule_) {
+                    case Eviction::LRU:
+                        better = e.last_used < best_used ||
+                                 (e.last_used == best_used && e.hits < best_hits);
+                        break;
+                    case Eviction::LFU:
+                        better = e.hits < best_hits ||
+                                 (e.hits == best_hits && e.last_used < best_used);
+                        break;
+                    case Eviction::Utility:
+                        better = score < best_score;
+                        break;
+                    case Eviction::None:
+                        break;
+                }
+            }
+            if (better) {
+                victim_node = &node;
+                victim_idx = i;
+                best_score = score;
+                best_used = e.last_used;
+                best_hits = e.hits;
+            }
+        };
+        // Depth-first, in insertion order: ties go to the first checkpoint found.
+        auto walk = [&](auto& self, Node& node, std::int64_t prev_pos) -> void {
+            for (auto& kid : node.kids) {
+                std::int64_t prev = prev_pos;
+                for (std::size_t i = 0; i < kid->ckpts.size(); ++i) {
+                    consider(*kid, i, prev);
+                    prev = kid->ckpts[i].ckpt.pos;
+                }
+                self(self, *kid, prev);
+            }
+        };
+        walk(walk, root_, 0);
+        victim_node->ckpts.erase(victim_node->ckpts.begin() +
+                                 static_cast<std::ptrdiff_t>(victim_idx));
+        ++evictions_;
     }
 }
 
@@ -212,14 +340,6 @@ std::int64_t PrefixCache::checkpoints() const {
 std::int64_t PrefixCache::kv_bytes() const {
     const auto per_token = static_cast<std::int64_t>(attn_.size()) * 2 * kv_heads_ * head_dim_ * 4;
     return tokens() * per_token;
-}
-
-std::int64_t PrefixCache::checkpoint_bytes() const {
-    std::int64_t b = 0;
-    for_each(root_, [&](const Node& n) {
-        for (const StateCheckpoint& c : n.ckpts) b += c.bytes();
-    });
-    return b;
 }
 
 }  // namespace bibbity

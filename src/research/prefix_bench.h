@@ -30,4 +30,14 @@ std::vector<Workload> make_workloads(const std::vector<std::int32_t>& text);
 void run_prefix_bench(const ModelWeights& w, const ModelConfig& c,
                       const std::vector<Workload>& workloads);
 
+// R1 experiment 2: an interleaved stream of everything at once, seeded. 4 multi-turn chats
+// (5 turns each, on one of two system prompts), 8 single requests on the second system
+// prompt, 10 few-shot questions on one template, and 10 one-off requests with nothing
+// shared. Conversation turns stay in order; which stream goes next is random.
+Workload make_mixed_workload(const std::vector<std::int32_t>& text, std::uint64_t seed);
+
+// R1 experiment 2: eviction rules x checkpoint budgets, simulated (metadata-only cache, no
+// model: token counts are exact, see PrefixCache). Prints % of prompt tokens computed.
+void run_eviction_sweep(const ModelConfig& c, const std::vector<Workload>& workloads);
+
 }  // namespace bibbity

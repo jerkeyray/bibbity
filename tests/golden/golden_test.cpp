@@ -477,6 +477,62 @@ TEST(E2E, PrefixCacheEqualsFromScratch) {
                 static_cast<double>(cache.checkpoint_bytes()) / 1e6);
 }
 
+// The eviction sweep runs on a metadata-only cache without the model. That's only valid if
+// it makes exactly the decisions a real cache does: same requests, same budget (tight enough
+// to evict), same stats for every request, same evictions.
+TEST(E2E, PrefixCacheSimulationMatchesReal) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("long_context"), m);
+    const ModelConfig& c = m->cfg;
+    Golden G("long_context");
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    auto span = [&](std::size_t a, std::size_t b) {
+        return std::vector<std::int32_t>(ids.begin() + static_cast<std::ptrdiff_t>(a),
+                                         ids.begin() + static_cast<std::ptrdiff_t>(b));
+    };
+    auto join = [](std::vector<std::int32_t> a, const std::vector<std::int32_t>& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    const auto sys = span(0, 150);
+    const std::vector<std::vector<std::int32_t>> requests = {
+        join(sys, span(200, 260)), join(sys, span(300, 340)), span(400, 520),
+        join(join(sys, span(200, 260)), span(520, 560)), join(sys, span(350, 380)),
+        span(400, 560)};
+    const CheckpointPolicy policy{64, true, true};
+
+    for (Eviction rule : {Eviction::LRU, Eviction::Utility}) {
+        SCOPED_TRACE(eviction_name(rule));
+        PrefixCache real(c);
+        PrefixCache sim(c, PrefixCache::Storage::MetadataOnly);
+        real.set_budget(3 * real.checkpoint_size(), rule);
+        sim.set_budget(3 * sim.checkpoint_size(), rule);
+        Workspace ws = make_workspace(c, kDefaultChunk, 600);
+        Tensor logits({c.vocab});
+        std::int64_t resumed = 0;
+        for (std::size_t r = 0; r < requests.size(); ++r) {
+            SCOPED_TRACE(::testing::Message() << "request " << r);
+            ModelState st = make_state(c, 600);
+            const PrefillStats a =
+                prefill_with_cache(m->w, c, &real, policy, requests[r], st, ws, logits.view());
+            const PrefillStats b = simulate_prefill(sim, policy, requests[r]);
+            EXPECT_EQ(a.matched, b.matched);
+            EXPECT_EQ(a.resumed, b.resumed);
+            EXPECT_EQ(a.computed, b.computed);
+            EXPECT_EQ(a.saved, b.saved);
+            EXPECT_EQ(real.checkpoints(), sim.checkpoints());
+            resumed += a.resumed;
+        }
+        EXPECT_GT(resumed, 0) << "some requests should resume from the cache";
+        EXPECT_GT(real.evictions(), 0) << "the budget should force evictions";
+        EXPECT_EQ(real.evictions(), sim.evictions());
+        EXPECT_EQ(real.tokens(), sim.tokens());
+    }
+}
+
 TEST(Layers, ShortChat) {
     layers_test("short_chat");
 }

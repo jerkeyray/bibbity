@@ -1,11 +1,13 @@
 #include "research/prefix_bench.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
 #include "model/forward.h"
 #include "model/prefix_prefill.h"
 #include "runtime/check.h"
+#include "sample/rng.h"
 #include "state/prefix_cache.h"
 #include "state/state.h"
 
@@ -112,6 +114,93 @@ void run_prefix_bench(const ModelWeights& w, const ModelConfig& c,
                         static_cast<double>(cache.kv_bytes()) / 1e6,
                         static_cast<double>(cache.checkpoint_bytes()) / 1e6, per_mb, secs);
             std::fflush(stdout);
+        }
+    }
+}
+
+Workload make_mixed_workload(const std::vector<std::int32_t>& text, std::uint64_t seed) {
+    // Streams of requests; a conversation is one stream, every other request its own.
+    std::vector<std::vector<std::vector<std::int32_t>>> streams;
+    const auto sys_a = cut(text, 0, 450);
+    const auto sys_b = cut(text, 2000, 2380);
+    for (std::size_t i = 0; i < 4; ++i) {
+        // Opening message differs per conversation; each later turn adds 150 more tokens.
+        std::vector<std::int32_t> prompt =
+            join(i % 2 == 0 ? sys_a : sys_b, cut(text, 500 + 60 * i, 560 + 60 * i));
+        std::vector<std::vector<std::int32_t>> conv;
+        for (std::size_t turn = 0; turn < 5; ++turn) {
+            if (turn > 0) {
+                const std::size_t at = 2400 + 300 * i + 150 * (turn - 1);
+                prompt = join(prompt, cut(text, at, at + 150));
+            }
+            conv.push_back(prompt);
+        }
+        streams.push_back(std::move(conv));
+    }
+    for (std::size_t i = 0; i < 8; ++i) {
+        streams.push_back({join(sys_b, cut(text, 1700 + 40 * i, 1740 + 40 * i))});
+    }
+    const auto tmpl = cut(text, 1000, 1700);
+    for (std::size_t i = 0; i < 10; ++i) {
+        streams.push_back({join(tmpl, cut(text, 3500 + 40 * i, 3540 + 40 * i))});
+    }
+    for (std::size_t i = 0; i < 10; ++i) {
+        const std::size_t at = 600 + 311 * i;  // unaligned slices, unlikely to share a prefix
+        streams.push_back({cut(text, at, at + 300)});
+    }
+
+    Workload w{"mixed",
+               "48 requests interleaved at random: 4 five-turn chats on 2 system prompts, 8 "
+               "requests on one system prompt, 10 few-shot questions, 10 one-offs",
+               {}};
+    Rng rng(seed);
+    std::vector<std::size_t> next(streams.size(), 0);
+    std::vector<std::size_t> live(streams.size());
+    for (std::size_t i = 0; i < live.size(); ++i) live[i] = i;
+    while (!live.empty()) {
+        const std::size_t pick = static_cast<std::size_t>(rng.next() % live.size());
+        const std::size_t s = live[pick];
+        w.requests.push_back(streams[s][next[s]++]);
+        if (next[s] == streams[s].size()) {
+            live.erase(live.begin() + static_cast<std::ptrdiff_t>(pick));
+        }
+    }
+    return w;
+}
+
+void run_eviction_sweep(const ModelConfig& c, const std::vector<Workload>& workloads) {
+    const Eviction rules[] = {Eviction::LRU, Eviction::LFU, Eviction::Utility};
+    const std::int64_t budgets[] = {1, 2, 4, 8, 16};  // in checkpoints (20.2 MB each)
+    const Policy policies[] = {{"end + branch", true, {0, true, true}},
+                               {"every 64", true, {64, false, false}}};
+    for (const Workload& wl : workloads) {
+        std::int64_t total = 0;
+        for (const auto& r : wl.requests) total += static_cast<std::int64_t>(r.size());
+        std::printf("\n### %s\n%s. %lld prompt tokens. Cells: %% of prompt tokens computed "
+                    "(no cache = 100%%).\n\n",
+                    wl.name.c_str(), wl.what.c_str(), static_cast<long long>(total));
+        std::printf("| policy | eviction | 1 ckpt | 2 | 4 | 8 | 16 | unlimited (ckpts kept) |\n");
+        std::printf("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        for (const Policy& pol : policies) {
+            auto run = [&](Eviction rule, std::int64_t budget_ckpts, std::int64_t* kept) {
+                PrefixCache cache(c, PrefixCache::Storage::MetadataOnly);
+                cache.set_budget(budget_ckpts * cache.checkpoint_size(), rule);
+                std::int64_t computed = 0;
+                for (const auto& r : wl.requests) {
+                    computed += simulate_prefill(cache, pol.p, r).computed;
+                }
+                if (kept != nullptr) *kept = cache.checkpoints();
+                return 100.0 * static_cast<double>(computed) / static_cast<double>(total);
+            };
+            std::int64_t kept = 0;
+            const double unlimited = run(Eviction::None, 0, &kept);
+            for (const Eviction rule : rules) {
+                std::printf("| %s | %s |", pol.name, eviction_name(rule));
+                for (const std::int64_t b : budgets) {
+                    std::printf(" %.0f%% |", run(rule, b, nullptr));
+                }
+                std::printf(" %.0f%% (%lld) |\n", unlimited, static_cast<long long>(kept));
+            }
         }
     }
 }

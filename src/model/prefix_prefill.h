@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include "loader/config.h"
 #include "model/forward.h"
@@ -36,11 +37,26 @@ struct PrefillStats {
     std::int64_t saved = 0;     // checkpoints taken
 };
 
+// How a request's prefill is cut: pieces of [previous end, end), saving a checkpoint after
+// the pieces marked `save`. Shared by the real run and the simulation so they can't drift.
+struct PrefillPiece {
+    std::int64_t end = 0;
+    bool save = false;
+};
+std::vector<PrefillPiece> plan_prefill(std::int64_t n, const PrefixCache::Hit& hit,
+                                       const CheckpointPolicy& policy, bool caching);
+
 // `state` must be fresh (pos 0) with room for the prompt; `logits` gets the last token's.
 // With cache == nullptr it's a plain prefill (the no-cache baseline).
 PrefillStats prefill_with_cache(const ModelWeights& w, const ModelConfig& c, PrefixCache* cache,
                                 const CheckpointPolicy& policy,
                                 std::span<const std::int32_t> tokens, ModelState& state,
                                 Workspace& ws, TensorView logits);
+
+// The same decisions on a metadata-only cache (PrefixCache::Storage::MetadataOnly), without
+// running the model: identical stats in microseconds. For sweeping eviction rules and
+// budgets over many requests.
+PrefillStats simulate_prefill(PrefixCache& cache, const CheckpointPolicy& policy,
+                              std::span<const std::int32_t> tokens);
 
 }  // namespace bibbity
