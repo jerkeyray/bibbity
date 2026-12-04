@@ -27,6 +27,17 @@ ModelState make_state(const ModelConfig& c, std::int64_t max_context) {
     return st;
 }
 
+void enable_recurrence_log(ModelState& s, std::int64_t tokens) {
+    BIBBITY_CHECK(tokens > 0, "enable_recurrence_log: need room for at least one token");
+    for (DeltaNetState& d : s.delta) {
+        if (d.s.empty()) continue;
+        const std::int64_t heads = d.s.shape(0);
+        const std::int64_t width = d.s.shape(1) + d.s.shape(2) + 2;
+        d.log = Tensor::zeros({tokens, heads, width});
+        d.logged = 0;
+    }
+}
+
 ModelState clone_state(const ModelState& s) {
     ModelState c;
     c.pos = s.pos;
@@ -36,6 +47,8 @@ ModelState clone_state(const ModelState& s) {
         if (!s.delta[l].s.empty()) {
             c.delta[l].conv = s.delta[l].conv.clone();
             c.delta[l].s = s.delta[l].s.clone();
+            if (!s.delta[l].log.empty()) c.delta[l].log = s.delta[l].log.clone();
+            c.delta[l].logged = s.delta[l].logged;
         }
         if (!s.kv[l].k.empty()) {
             c.kv[l].k = s.kv[l].k.clone();

@@ -85,5 +85,24 @@ TEST(LossyCheckpoint, BytesCountKeptHeadsAndExactConv) {
     EXPECT_EQ(lossy_bytes(c, keep, true), 3 * 4 * 2 + conv);
 }
 
+
+TEST(LossyCheckpoint, HorizonMaskSelectsShortHeads) {
+    const HeadHorizons h = {{1.0, 500.0}, {}, {4.0, 4.5}};
+    const HeadMask m = heads_with_horizon_at_most(h, 4.0);
+    EXPECT_EQ(m[0], (std::vector<bool>{true, false}));
+    EXPECT_TRUE(m[1].empty());
+    EXPECT_EQ(m[2], (std::vector<bool>{true, false}));
+}
+
+TEST(LossyCheckpoint, ReplayBytesCountStateLogAndConv) {
+    const ModelConfig c = tiny();  // per head: state 2 x 2 = 4 values, log entry 2 + 2 + 2 = 6
+    const HeadMask keep = {{true, false}, {}, {false, false}};
+    const HeadMask replay = {{false, true}, {}, {true, true}};
+    const std::int64_t conv = 2 * 1 * c.lin_qkv_dim() * 4;
+    EXPECT_EQ(replay_bytes(c, keep, replay, 5, false), 1 * 4 * 4 + 3 * 5 * 6 * 4 + conv);
+    EXPECT_EQ(replay_bytes(c, keep, replay, 5, true), 1 * 4 * 2 + 3 * 5 * 6 * 2 + conv);
+    EXPECT_EQ(replay_bytes(c, keep, replay, 0, true), 1 * 4 * 2 + conv);
+}
+
 }  // namespace
 }  // namespace bibbity

@@ -34,6 +34,7 @@
 #include "model/prefix_prefill.h"
 #include "model/weights.h"
 #include "ops/ops.h"
+#include "research/lossy_checkpoint.h"
 #include "runtime/arena.h"
 #include "state/prefix_cache.h"
 #include "state/state.h"
@@ -528,6 +529,45 @@ TEST(E2E, PrefixCacheSimulationMatchesReal) {
         EXPECT_GT(real.evictions(), 0) << "the budget should force evictions";
         EXPECT_EQ(real.evictions(), sim.evictions());
         EXPECT_EQ(real.tokens(), sim.tokens());
+    }
+}
+
+// Replaying a head's logged recurrence inputs from zero rebuilds its state. When the log
+// reaches back to position 0, that's the same updates in the same order as the layer ran,
+// so every one of the 288 head states must come back bit for bit. Also checks that the log
+// changes nothing about the forward pass itself.
+TEST(E2E, RecurrenceReplayIsExact) {
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    Golden G("short_chat");
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const auto T = static_cast<std::int64_t>(ids.size());
+    Workspace ws = make_workspace(c, kDefaultChunk, T);
+    Tensor plain_logits({c.vocab});
+    Tensor logged_logits({c.vocab});
+    ModelState plain = make_state(c, T);
+    forward(m->w, c, ids, plain, ws, plain_logits.view());
+    ModelState logged = make_state(c, T);
+    enable_recurrence_log(logged, 64);
+    forward(m->w, c, ids, logged, ws, logged_logits.view());
+    for (std::int64_t v = 0; v < c.vocab; ++v) {
+        ASSERT_EQ(plain_logits.data()[v], logged_logits.data()[v]) << "the log changed logit " << v;
+    }
+
+    ModelState rebuilt = clone_state(logged);
+    HeadHorizons every(static_cast<std::size_t>(c.n_layers()));
+    for (std::size_t l = 0; l < every.size(); ++l) {
+        if (c.layers[l] == LayerType::DeltaNet) {
+            every[l].assign(static_cast<std::size_t>(c.lin_v_heads), 1.0);
+        }
+    }
+    replay_heads(rebuilt, heads_with_horizon_at_most(every, 1.0), 64, false);
+    for (std::size_t l = 0; l < rebuilt.delta.size(); ++l) {
+        const Tensor& want = logged.delta[l].s;
+        const Tensor& got = rebuilt.delta[l].s;
+        for (std::int64_t i = 0; i < want.numel(); ++i) {
+            ASSERT_EQ(got.data()[i], want.data()[i]) << "layer " << l << ", element " << i;
+        }
     }
 }
 

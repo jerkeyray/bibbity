@@ -31,7 +31,7 @@ A transformer can reuse a cached prefix from any position. A hybrid can only res
 
 - checkpoint where requests branch, not on a fixed grid: 5–7× more reuse per MB
 - under a memory budget, evict by tokens saved × uses ÷ age: within 6 points of an unlimited cache on 16% of the memory
-- store checkpoints in bf16: half the size, no change in output
+- store checkpoints in bf16, and rebuild fast-forgetting heads from a short replay log: 43% of the size, no change in output
 
 ## Build
 

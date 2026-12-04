@@ -25,7 +25,15 @@ inline constexpr std::int64_t kKvBlock = 16;
 struct DeltaNetState {
     Tensor conv;  // [K-1, qkv_dim]: the last K-1 inputs to the causal conv, oldest first
     Tensor s;     // [heads, k_dim, v_dim]: the recurrent memory, starts at 0
+
+    // Optional, empty by default: a ring of the last R tokens' recurrence inputs per head,
+    // [R, heads, k_dim + v_dim + 2] = (k, v, decay, beta). Enough to rebuild a head's state
+    // by replaying those tokens (research/lossy_checkpoint.h). Filled by the layer when
+    // allocated (enable_recurrence_log).
+    Tensor log;
+    std::int64_t logged = 0;  // tokens written to the log so far
 };
+
 
 // One attention layer's cache for one sequence.
 // Storage per physical block: [kv_heads, kKvBlock, head_dim]. Within a block, one KV
@@ -60,6 +68,9 @@ struct ModelState {
 // A fresh state: zero conv and recurrent state, empty KV caches holding `max_context`
 // positions (rounded up to whole blocks).
 ModelState make_state(const ModelConfig& c, std::int64_t max_context);
+
+// Allocate every DeltaNet layer's recurrence log with room for the last `tokens` tokens.
+void enable_recurrence_log(ModelState& s, std::int64_t tokens);
 
 // A full copy: every KV block, the block tables, every DeltaNet state, the position.
 // Allocates; for experiments and tests, not the decode loop.

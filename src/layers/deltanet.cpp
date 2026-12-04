@@ -120,6 +120,15 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
                 const float* vt = v.data() + (t * H + h) * Dv;
                 const float dec = decay.data()[t * H + h];
                 const float bt = beta.data()[t * H + h];
+                if (!state.log.empty()) {
+                    // Record this token's inputs for replay: (k, v, decay, beta).
+                    const std::int64_t slot = (state.logged + t) % state.log.shape(0);
+                    float* e = state.log.data() + (slot * H + h) * (Dk + Dv + 2);
+                    std::copy_n(kt, Dk, e);
+                    std::copy_n(vt, Dv, e + Dk);
+                    e[Dk + Dv] = dec;
+                    e[Dk + Dv + 1] = bt;
+                }
                 float* rc = recall.data();
                 std::fill_n(rc, Dv, 0.0f);
                 for (std::int64_t i = 0; i < Dk; ++i) {
@@ -142,6 +151,7 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
                 }
             }
         }
+        state.logged += T;
     }
 
     // 4. Gated output norm per head: rmsnorm(o) * w (plain weight) * silu(z), then out_proj.

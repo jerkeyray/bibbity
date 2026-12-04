@@ -47,6 +47,25 @@ void degrade_state(ModelState& s, const HeadMask& keep, bool bf16);
 // Bytes a lossy checkpoint would store: kept heads' state (fp32 or bf16) + exact conv.
 std::int64_t lossy_bytes(const ModelConfig& c, const HeadMask& keep, bool bf16);
 
+// Ragged with replay: instead of a head's 128 x 128 state, store its last R tokens' recurrence
+// inputs (k, v, decay, beta: 258 values per token) and rebuild the state on restore by
+// replaying them from zero. Pays only while R < ~63 tokens, and is close only for heads whose
+// memory is much shorter than R.
+
+// Heads whose horizon is at most `max_horizon` tokens.
+HeadMask heads_with_horizon_at_most(const HeadHorizons& h, double max_horizon);
+
+// Rebuild the state of the heads in `replay` from the last `tokens` entries of the recurrence
+// log (enable_recurrence_log), starting from zero. With tokens = 0 the heads are zeroed. If the
+// log reaches back to position 0 the result equals the real state bit for bit. bf16: round
+// the logged inputs to bf16 first, as a bf16 log would store them.
+void replay_heads(ModelState& s, const HeadMask& replay, std::int64_t tokens, bool bf16);
+
+// Bytes of a checkpoint that keeps `keep` heads' state and `replay` heads' last `tokens`
+// inputs, in fp32 or bf16, plus the exact conv state.
+std::int64_t replay_bytes(const ModelConfig& c, const HeadMask& keep, const HeadMask& replay,
+                          std::int64_t tokens, bool bf16);
+
 // The experiment: horizons calibrated on `calib`, drift measured on `eval` (needs >= 3,300
 // tokens). Prints markdown.
 void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,

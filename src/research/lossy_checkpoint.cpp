@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "model/forward.h"
 #include "ops/ops.h"
@@ -153,6 +155,84 @@ std::int64_t lossy_bytes(const ModelConfig& c, const HeadMask& keep, bool bf16) 
     return state + conv;
 }
 
+HeadMask heads_with_horizon_at_most(const HeadHorizons& h, double max_horizon) {
+    HeadMask m(h.size());
+    for (std::size_t l = 0; l < h.size(); ++l) {
+        m[l].assign(h[l].size(), false);
+        for (std::size_t i = 0; i < h[l].size(); ++i) m[l][i] = h[l][i] <= max_horizon;
+    }
+    return m;
+}
+
+void replay_heads(ModelState& s, const HeadMask& replay, std::int64_t tokens, bool bf16) {
+    BIBBITY_CHECK(replay.size() == s.delta.size(), "replay_heads: mask doesn't match the model");
+    for (std::size_t l = 0; l < s.delta.size(); ++l) {
+        DeltaNetState& d = s.delta[l];
+        if (d.s.empty()) continue;
+        const std::int64_t H = d.s.shape(0);
+        const std::int64_t Dk = d.s.shape(1);
+        const std::int64_t Dv = d.s.shape(2);
+        const std::int64_t W = Dk + Dv + 2;
+        std::int64_t n = 0;
+        std::int64_t R = 1;
+        if (tokens > 0) {
+            BIBBITY_CHECK(!d.log.empty(), "replay_heads: recurrence log not enabled");
+            R = d.log.shape(0);
+            BIBBITY_CHECK(tokens <= R, "replay_heads: log holds fewer tokens than asked");
+            n = std::min(tokens, d.logged);
+        }
+        std::vector<float> e(static_cast<std::size_t>(W));
+        std::vector<float> rc(static_cast<std::size_t>(Dv));
+        for (std::int64_t h = 0; h < H; ++h) {
+            if (!replay[l][static_cast<std::size_t>(h)]) continue;
+            float* S = d.s.data() + h * Dk * Dv;
+            std::fill_n(S, Dk * Dv, 0.0f);
+            for (std::int64_t t = d.logged - n; t < d.logged; ++t) {
+                const float* src = d.log.data() + ((t % R) * H + h) * W;
+                for (std::int64_t i = 0; i < W; ++i) {
+                    e[static_cast<std::size_t>(i)] = bf16 ? round_to_bf16(src[i]) : src[i];
+                }
+                const float* kt = e.data();
+                const float* vt = e.data() + Dk;
+                const float dec = e[static_cast<std::size_t>(Dk + Dv)];
+                const float bt = e[static_cast<std::size_t>(Dk + Dv + 1)];
+                // The same update as layers/deltanet.cpp, in the same order, so a full replay
+                // reproduces the state exactly.
+                std::fill(rc.begin(), rc.end(), 0.0f);
+                for (std::int64_t i = 0; i < Dk; ++i) {
+                    float* row = S + i * Dv;
+                    for (std::int64_t j = 0; j < Dv; ++j) {
+                        row[j] *= dec;
+                        rc[static_cast<std::size_t>(j)] += row[j] * kt[i];
+                    }
+                }
+                for (std::int64_t j = 0; j < Dv; ++j) {
+                    const auto u = static_cast<std::size_t>(j);
+                    rc[u] = (vt[j] - rc[u]) * bt;
+                }
+                for (std::int64_t i = 0; i < Dk; ++i) {
+                    float* row = S + i * Dv;
+                    for (std::int64_t j = 0; j < Dv; ++j) {
+                        row[j] += kt[i] * rc[static_cast<std::size_t>(j)];
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::int64_t replay_bytes(const ModelConfig& c, const HeadMask& keep, const HeadMask& replay,
+                          std::int64_t tokens, bool bf16) {
+    std::int64_t kept = 0;
+    std::int64_t replayed = 0;
+    for (const auto& row : keep) kept += std::count(row.begin(), row.end(), true);
+    for (const auto& row : replay) replayed += std::count(row.begin(), row.end(), true);
+    const std::int64_t b = bf16 ? 2 : 4;
+    const std::int64_t conv = n_delta_layers(c) * (c.conv_kernel - 1) * c.lin_qkv_dim() * 4;
+    return kept * c.lin_k_dim * c.lin_v_dim * b +
+           replayed * tokens * (c.lin_k_dim + c.lin_v_dim + 2) * b + conv;
+}
+
 void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
                                 std::span<const std::int32_t> calib,
                                 std::span<const std::int32_t> eval) {
@@ -177,17 +257,46 @@ void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
                 static_cast<long>(long_heads));
 
     // 2. Drift after resuming from each kind of lossy checkpoint.
+    // keep: fraction of heads (longest memory first) whose state is stored; the rest are
+    // zeroed. Or, with replay_horizon > 0: heads with a horizon up to that are rebuilt from
+    // their last replay_tokens logged inputs (zeroed if 0), the others stored.
     struct Variant {
         const char* name;
         double keep;
         bool bf16;
+        double replay_horizon = 0;
+        std::int64_t replay_tokens = 0;
     };
     const Variant variants[] = {
-        {"exact (fp32, all heads)", 1.0, false}, {"bf16 state", 1.0, true},
-        {"keep longest 75%", 0.75, false},       {"keep longest 50%", 0.5, false},
-        {"keep longest 25%", 0.25, false},       {"bf16 + keep longest 50%", 0.5, true},
-        {"bf16 + keep longest 25%", 0.25, true}, {"no state (conv only)", 0.0, false},
+        {"exact (fp32, all heads)", 1.0, false},
+        {"bf16 state", 1.0, true},
+        {"keep longest 75%, rest zeroed", 0.75, false},
+        {"keep longest 50%, rest zeroed", 0.5, false},
+        {"bf16, heads with horizon <= 4 zeroed", 1.0, true, 4, 0},
+        {"bf16, horizon <= 4 replayed from 16 tokens", 1.0, true, 4, 16},
+        {"bf16, horizon <= 8 replayed from 32 tokens", 1.0, true, 8, 32},
+        {"bf16, horizon <= 16 replayed from 32 tokens", 1.0, true, 16, 32},
+        {"bf16, horizon <= 16 replayed from 64 tokens", 1.0, true, 16, 64},
     };
+    std::int64_t log_tokens = 1;
+    for (const Variant& v : variants) log_tokens = std::max(log_tokens, v.replay_tokens);
+    auto masks = [&](const Variant& v) {
+        if (v.replay_horizon <= 0) {
+            HeadMask none = keep_longest(hz, 0.0);
+            return std::pair{keep_longest(hz, v.keep), none};
+        }
+        HeadMask replay = heads_with_horizon_at_most(hz, v.replay_horizon);
+        HeadMask keep = replay;
+        for (auto& row : keep) row.flip();
+        return std::pair{keep, replay};
+    };
+    for (double hmax : {4.0, 8.0, 16.0}) {
+        std::int64_t n = 0;
+        for (const auto& row : heads_with_horizon_at_most(hz, hmax)) {
+            n += std::count(row.begin(), row.end(), true);
+        }
+        std::printf("Heads with horizon <= %.0f: %lld.\n", hmax, static_cast<long long>(n));
+    }
     constexpr std::int64_t kGreedy = 32;
     const std::int64_t positions[] = {512, 1536, 3072};  // where the checkpoint was taken
     const std::int64_t continues[] = {1, 16, 128};       // prompt tokens after it
@@ -228,6 +337,7 @@ void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
 
     for (const std::int64_t p : positions) {
         ModelState base = make_state(c, max_ctx);
+        enable_recurrence_log(base, log_tokens);
         forward(w, c, eval.first(static_cast<std::size_t>(p)), base, ws, logits.view());
         for (std::size_t di = 0; di < kD; ++di) {
             const std::int64_t d = continues[di];
@@ -238,7 +348,9 @@ void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
             for (std::size_t vi = 0; vi < kV; ++vi) {
                 const Variant& v = variants[vi];
                 ModelState st = clone_state(base);
-                degrade_state(st, keep_longest(hz, v.keep), v.bf16);
+                const auto [keep, replay] = masks(v);
+                degrade_state(st, keep, v.bf16);
+                replay_heads(st, replay, v.replay_tokens, v.bf16);
                 Tensor got({c.vocab});
                 std::vector<std::int32_t> greedy;
                 continue_from(st, p, d, got, greedy);
@@ -272,7 +384,9 @@ void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
     for (std::size_t vi = 0; vi < kV; ++vi) {
         const Variant& v = variants[vi];
         const Acc& a = acc[vi];
-        const double bytes = static_cast<double>(lossy_bytes(c, keep_longest(hz, v.keep), v.bf16));
+        const auto [keep, replay] = masks(v);
+        const double bytes =
+            static_cast<double>(replay_bytes(c, keep, replay, v.replay_tokens, v.bf16));
         const double n = static_cast<double>(std::size(positions));
         double worst_rel = 0.0;
         for (double r : a.rel) worst_rel = std::max(worst_rel, r);
