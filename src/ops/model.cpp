@@ -1,3 +1,5 @@
+#include <arm_neon.h>
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -113,6 +115,48 @@ void conv1d_causal(ConstTensorView x, ConstTensorView w, TensorView out) {
                 if (src >= 0) {                                 // before t = 0: zero padding
                     sum += pw[c * kernel + k] * px[src * channels + c];
                 }
+            }
+            po[t * channels + c] = sum;
+        }
+    }
+}
+
+void conv1d_causal_tail(ConstTensorView x, ConstTensorView w, TensorView out) {
+    BIBBITY_CHECK(x.rank() == 2 && w.rank() == 2 && out.rank() == 2,
+                  "conv1d_tail: x [K-1+T, C], w [C, K], out [T, C]");
+    BIBBITY_CHECK(x.is_contiguous() && w.is_contiguous() && out.is_contiguous(),
+                  "conv1d_tail needs contiguous views");
+    const std::int64_t channels = x.shape(1);
+    const std::int64_t kernel = w.shape(1);
+    const std::int64_t seq = out.shape(0);
+    BIBBITY_CHECK(w.shape(0) == channels && out.shape(1) == channels,
+                  "conv1d_tail: one filter per channel, out [T, C]");
+    BIBBITY_CHECK(x.shape(0) == kernel - 1 + seq, "conv1d_tail: x needs K-1 + T rows");
+    BIBBITY_CHECK(!detail::overlaps(x.data(), x.numel(), out.data(), out.numel()),
+                  "conv1d_tail: out must not overlap x");
+
+    const float* px = x.data();
+    const float* pw = w.data();
+    float* po = out.data();
+    for (std::int64_t t = 0; t < seq; ++t) {
+        std::int64_t c = 0;
+        if (kernel == 4) {
+            // 4 channels at a time. w is [C, 4]: vld4 splits 16 floats into the 4 taps of 4
+            // channels. Each lane sums its taps oldest first from 0, as the scalar loop does.
+            for (; c + 4 <= channels; c += 4) {
+                const float32x4x4_t taps = vld4q_f32(pw + c * 4);
+                float32x4_t acc = vdupq_n_f32(0.0f);
+                acc = vfmaq_f32(acc, taps.val[0], vld1q_f32(px + (t + 0) * channels + c));
+                acc = vfmaq_f32(acc, taps.val[1], vld1q_f32(px + (t + 1) * channels + c));
+                acc = vfmaq_f32(acc, taps.val[2], vld1q_f32(px + (t + 2) * channels + c));
+                acc = vfmaq_f32(acc, taps.val[3], vld1q_f32(px + (t + 3) * channels + c));
+                vst1q_f32(po + t * channels + c, acc);
+            }
+        }
+        for (; c < channels; ++c) {
+            float sum = 0.0f;
+            for (std::int64_t k = 0; k < kernel; ++k) {
+                sum += pw[c * kernel + k] * px[(t + k) * channels + c];
             }
             po[t * channels + c] = sum;
         }

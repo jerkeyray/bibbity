@@ -127,4 +127,10 @@ void rope(TensorView x, std::span<const std::int64_t> positions, std::int64_t ro
 // out must not overlap x.
 void conv1d_causal(ConstTensorView x, ConstTensorView w, TensorView out);
 
+// The same conv, but x already starts with the K-1 inputs before the first output:
+// x [K-1+T, C], out [T, C], out[t, c] = sum_k w[c, k] * x[t + k, c]. Row t equals row
+// K-1+t of conv1d_causal(x), bit for bit, without computing the K-1 rows nobody needs.
+// Vectorized across channels. The DeltaNet layer's conv (x = [conv state ; new inputs]).
+void conv1d_causal_tail(ConstTensorView x, ConstTensorView w, TensorView out);
+
 }  // namespace bibbity::ops

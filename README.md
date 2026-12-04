@@ -10,7 +10,7 @@ bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML f
 
 | | |
 | --- | --- |
-| decode | 48 tok/s (bf16 weights, 10 threads, 56% of measured memory bandwidth) |
+| decode | ~60 tok/s at short context, ~45 at 2K, ~23 at 8K (bf16 weights, 10 threads) |
 | prefill | ~250 tok/s on a 634-token prompt |
 | correctness | greedy output identical to Hugging Face fp32 on every test prompt, up to 4K tokens |
 

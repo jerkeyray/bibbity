@@ -1,3 +1,7 @@
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -32,12 +36,24 @@ void check_binary(ConstTensorView a, ConstTensorView b, TensorView out) {
 // inf / inf = NaN for large x, and fast-math builds (later, for speed) may assume inf never
 // happens. Picking the branch by sign means exp() only ever sees a value <= 0, so it
 // returns something in (0, 1] and nothing overflows.
-float stable_sigmoid(float x) {
-    if (x >= 0.0f) {
-        return 1.0f / (1.0f + std::exp(-x));
+//
+// The exp is done in blocks by Accelerate's vectorized vvexpf: e = exp(-|x|), then
+// sigmoid = 1 / (1 + e) for x >= 0 and e / (1 + e) below. Writes sigmoid(x) * (x if times_x,
+// else 1). Elementwise, so in place is fine. A scalar exp per element was most of the time
+// in silu-heavy layers: ~200K calls per decode step.
+void sigmoid_block(const float* x, float* out, std::int64_t n, bool times_x) {
+    constexpr int kBlock = 256;
+    float e[kBlock];
+    for (std::int64_t i0 = 0; i0 < n; i0 += kBlock) {
+        const int m = static_cast<int>(std::min<std::int64_t>(kBlock, n - i0));
+        for (int j = 0; j < m; ++j) e[j] = -std::fabs(x[i0 + j]);
+        vvexpf(e, e, &m);
+        for (int j = 0; j < m; ++j) {
+            const float xi = x[i0 + j];
+            const float s = xi >= 0.0f ? 1.0f / (1.0f + e[j]) : e[j] / (1.0f + e[j]);
+            out[i0 + j] = times_x ? xi * s : s;
+        }
     }
-    const float e = std::exp(x);
-    return e / (1.0f + e);
 }
 
 }  // namespace
@@ -69,22 +85,12 @@ void mul(ConstTensorView a, ConstTensorView b, TensorView out) {
 
 void sigmoid(ConstTensorView x, TensorView out) {
     check_unary(x, out);
-    const float* px = x.data();
-    float* po = out.data();
-    const std::int64_t n = out.numel();
-    for (std::int64_t i = 0; i < n; ++i) {
-        po[i] = stable_sigmoid(px[i]);
-    }
+    sigmoid_block(x.data(), out.data(), out.numel(), false);
 }
 
 void silu(ConstTensorView x, TensorView out) {
     check_unary(x, out);
-    const float* px = x.data();
-    float* po = out.data();
-    const std::int64_t n = out.numel();
-    for (std::int64_t i = 0; i < n; ++i) {
-        po[i] = px[i] * stable_sigmoid(px[i]);
-    }
+    sigmoid_block(x.data(), out.data(), out.numel(), true);
 }
 
 }  // namespace bibbity::ops

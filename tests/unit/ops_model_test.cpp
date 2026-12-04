@@ -1,12 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
 #include "op_fixtures.h"
 #include "op_test_util.h"
 #include "ops/ops.h"
+#include "sample/rng.h"
 
 namespace bibbity {
 namespace {
@@ -134,6 +136,38 @@ TEST(OpsModelDeathTest, Conv1dRejectsInPlace) {
     Tensor x({9, 6});
     const Tensor w({6, 4});
     EXPECT_DEATH(ops::conv1d_causal(x.view(), w.view(), x.view()), "must not overlap");
+}
+
+
+// The tail conv is the reference conv without its first K-1 rows: row t must equal row
+// K-1+t of conv1d_causal bit for bit. 6150 channels leaves a scalar tail after the 4-wide
+// loop; kernel 3 takes the scalar path entirely.
+TEST(OpsModel, Conv1dTailEqualsReferenceRows) {
+    Rng rng(31);
+    for (const std::int64_t kernel : {4, 3}) {
+        for (const std::int64_t seq : {1, 2, 7}) {
+            SCOPED_TRACE(::testing::Message() << "kernel " << kernel << ", T " << seq);
+            const std::int64_t channels = 6150;
+            Tensor x({kernel - 1 + seq, channels});
+            Tensor w({channels, kernel});
+            for (std::int64_t i = 0; i < x.numel(); ++i) {
+                x.data()[i] = static_cast<float>(rng.uniform() * 2 - 1);
+            }
+            for (std::int64_t i = 0; i < w.numel(); ++i) {
+                w.data()[i] = static_cast<float>(rng.uniform() * 2 - 1);
+            }
+            Tensor full({kernel - 1 + seq, channels});
+            ops::conv1d_causal(x.view(), w.view(), full.view());
+            Tensor tail({seq, channels});
+            ops::conv1d_causal_tail(x.view(), w.view(), tail.view());
+            for (std::int64_t i = 0; i < tail.numel(); ++i) {
+                ASSERT_EQ(std::memcmp(tail.data() + i, full.data() + (kernel - 1) * channels + i,
+                                      sizeof(float)),
+                          0)
+                    << "element " << i;
+            }
+        }
+    }
 }
 
 }  // namespace

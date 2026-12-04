@@ -1,3 +1,7 @@
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -55,6 +59,8 @@ void rmsnorm_impl(ConstTensorView x, ConstTensorView w, float eps, float offset,
 
 }  // namespace
 
+constexpr std::int64_t kExpBlock = 1 << 20;
+
 void softmax(ConstTensorView x, TensorView out) {
     check_row_op(x, out);
     const std::int64_t dim = x.shape(x.rank() - 1);
@@ -70,11 +76,13 @@ void softmax(ConstTensorView x, TensorView out) {
         }
         // Pass 2: exp(x - max) is in (0, 1], and at least one term is exactly 1, so the
         // sum is >= 1: never 0, never overflowing.
-        float sum = 0.0f;
-        for (std::int64_t i = 0; i < dim; ++i) {
-            o[i] = std::exp(in[i] - max);
-            sum += o[i];
+        for (std::int64_t i = 0; i < dim; ++i) o[i] = in[i] - max;
+        for (std::int64_t i0 = 0; i0 < dim; i0 += kExpBlock) {
+            const int m = static_cast<int>(std::min<std::int64_t>(kExpBlock, dim - i0));
+            vvexpf(o + i0, o + i0, &m);  // Accelerate's vectorized exp
         }
+        float sum = 0.0f;
+        for (std::int64_t i = 0; i < dim; ++i) sum += o[i];
         // Pass 3: normalize. One divide, then multiplies.
         const float inv = 1.0f / sum;
         for (std::int64_t i = 0; i < dim; ++i) {

@@ -39,7 +39,7 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
     //    inputs]. The conv for output t reads inputs t-3..t, so the first outputs of this
     //    call need the last 3 inputs of the previous call: that's the conv state.
     const TensorView xc = arena.alloc({K - 1 + T, C});
-    const TensorView conv = arena.alloc({K - 1 + T, C});
+    const TensorView qkv = arena.alloc({T, C});
     const TensorView z = arena.alloc({T, H * Dv});
     const TensorView beta = arena.alloc({T, H});
     const TensorView decay = arena.alloc({T, H});
@@ -56,7 +56,7 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
     }
     {
         BIBBITY_TRACE("dnet.conv", (2 * (K - 1 + T) * C + C * K) * 4);
-        ops::conv1d_causal(xc, w.conv.view(), conv);
+        ops::conv1d_causal_tail(xc, w.conv.view(), qkv);
         if (!state.conv_log.empty()) {
             // Record each new token's pre-conv input, so the conv state can be rebuilt at
             // any logged position.
@@ -70,8 +70,6 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
         std::memcpy(state.conv.data(), xc.data() + T * C,
                     static_cast<std::size_t>((K - 1) * C) * sizeof(float));
     }
-    // Rows 0..K-2 of `conv` saw the zero padding before the state, not real inputs: skip them.
-    const TensorView qkv = conv.slice(K - 1, K - 1 + T);  // [T, C]
 
     // 2. silu, split into per-head q, k, v (contiguous copies: the row ops need contiguous
     //    input), l2norm q and k, scale q.
