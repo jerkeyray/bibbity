@@ -15,6 +15,14 @@
 //              row; on a rejection, restore and replay a + 1 tokens of the delta rule (no
 //              projections, attention or FFN), then rebuild the conv state from the log
 //
+// Draft length: fixed (always up to max_draft), or adaptive. Adaptive picks the k that
+// maximizes expected tokens per millisecond,
+//   (1 + p + p^2 + ... + p^k) / (D + s k + snapshot + rollback (1 - p^k)),
+// with p the chance a draft token is accepted, D a plain decode step and s the extra verify
+// cost per draft token, all estimated online. k = 0 means a plain step. Even then the drafter's
+// first guess is compared with the token that actually comes next (a free "shadow" draft), so
+// p keeps updating and drafting resumes when the text starts repeating.
+//
 // Output is identical to greedy decoding, token for token, and so is the state
 // (E2E.SpeculativeEqualsGreedy).
 
@@ -33,6 +41,8 @@ namespace bibbity {
 enum class Rollback { Recompute, Replay };
 const char* rollback_name(Rollback r);
 
+enum class DraftLength { Fixed, Adaptive };
+
 // Prompt lookup: find the latest earlier occurrence of the context's last n tokens (n = 3,
 // then 2, then 1) and propose up to max_k tokens that followed it. `out` is cleared first;
 // empty if nothing matches.
@@ -45,6 +55,8 @@ struct SpecStats {
     std::int64_t drafted = 0;      // draft tokens checked
     std::int64_t accepted = 0;     // draft tokens accepted
     std::int64_t rollbacks = 0;    // verifies that rejected something
+    std::int64_t shadows = 0;      // free guesses checked during plain steps
+    std::int64_t shadow_hits = 0;
     double verify_ms = 0;
     double snapshot_ms = 0;
     double rollback_ms = 0;
@@ -55,7 +67,8 @@ class SpeculativeDecoder {
   public:
     // max_draft: at most this many draft tokens per step (<= ops::kSmallBatchMax - 1).
     SpeculativeDecoder(const ModelWeights& w, const ModelConfig& c, std::int64_t max_context,
-                       std::int64_t max_draft, Rollback rollback);
+                       std::int64_t max_draft, Rollback rollback,
+                       DraftLength length = DraftLength::Fixed);
 
     void prefill(std::span<const std::int32_t> prompt);
 
@@ -67,11 +80,22 @@ class SpeculativeDecoder {
 
   private:
     void roll_back(std::span<const std::int32_t> chunk, std::int64_t keep);
+    std::int64_t choose_k(std::int64_t cap) const;
+    void observe(std::int64_t accepted, std::int64_t rejected);
 
     const ModelWeights& w_;
     const ModelConfig& c_;
     std::int64_t max_draft_;
     Rollback rollback_;
+    DraftLength length_;
+    // Adaptive estimates: acceptance chance per draft token, and costs in ms. 0 = not yet
+    // measured (then s is taken as 0.3 D, the ratio measured on this machine).
+    double p_ = 0.5;
+    double step_ms_ = 0;
+    double slope_ms_ = 0;
+    double snapshot_ms_ = 0;
+    double rollback_ms_ = 0;
+    std::int32_t shadow_ = -1;  // pending shadow guess for the next token
     ModelState state_;
     Workspace ws_;
     Tensor logits_;    // [vocab]: prediction for the next position
@@ -81,6 +105,7 @@ class SpeculativeDecoder {
     std::int64_t snap_logged_ = 0;
     std::vector<std::int32_t> context_;  // prompt + generated tokens
     std::vector<std::int32_t> draft_;
+    std::vector<std::int32_t> guess_;
     std::vector<std::int32_t> chunk_;
     std::vector<float> rc_;
     SpecStats stats_;

@@ -36,7 +36,7 @@ A transformer can reuse a cached prefix from any position. A hybrid can only res
 
 ## Speculative decoding with state rollback
 
-A DeltaNet layer can't un-see a rejected draft token. Restoring a snapshot and replaying only the delta rule for the kept tokens rolls it back exactly in ~1.5 ms, 15–20× cheaper than recomputing them. On an edit-style prompt decoding is 2.3–2.7× faster than greedy with identical output ([notes](docs/notes/speculative-decoding.md)).
+A DeltaNet layer can't un-see a rejected draft token. Restoring a snapshot and replaying only the delta rule for the kept tokens rolls it back exactly in ~1.5 ms, 15–20× cheaper than recomputing them. Choosing the draft length from a running cost model keeps it from ever losing to greedy: 2.7× faster on an edit-style prompt, 1.1× on prompts where guesses rarely land, output identical to greedy ([notes](docs/notes/speculative-decoding.md)).
 
 ## Build
 

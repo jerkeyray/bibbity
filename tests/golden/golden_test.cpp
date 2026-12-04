@@ -605,11 +605,24 @@ TEST(E2E, SpeculativeEqualsGreedy) {
             forward(m->w, c, one, greedy_state, ws, logits.view());
         }
 
-        for (Rollback rb : {Rollback::Recompute, Rollback::Replay}) {
-            for (std::int64_t k : {4, 7}) {
-                SCOPED_TRACE(::testing::Message() << prompt_name << ", " << rollback_name(rb)
-                                                  << ", k " << k);
-                SpeculativeDecoder spec(m->w, c, ctx, k, rb);
+        struct Config {
+            Rollback rb;
+            std::int64_t k;
+            DraftLength len;
+        };
+        const Config configs[] = {{Rollback::Recompute, 4, DraftLength::Fixed},
+                                  {Rollback::Recompute, 7, DraftLength::Fixed},
+                                  {Rollback::Replay, 4, DraftLength::Fixed},
+                                  {Rollback::Replay, 7, DraftLength::Fixed},
+                                  {Rollback::Replay, 7, DraftLength::Adaptive}};
+        for (const Config& cfg : configs) {
+            {
+                const Rollback rb = cfg.rb;
+                const std::int64_t k = cfg.k;
+                SCOPED_TRACE(::testing::Message()
+                             << prompt_name << ", " << rollback_name(rb) << ", k " << k
+                             << (cfg.len == DraftLength::Adaptive ? " adaptive" : ""));
+                SpeculativeDecoder spec(m->w, c, ctx, k, rb, cfg.len);
                 spec.prefill(prompt);
                 const std::vector<std::int32_t> got = spec.generate(kNew, kImEnd);
                 ASSERT_EQ(got, greedy);

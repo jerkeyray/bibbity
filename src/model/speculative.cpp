@@ -45,11 +45,12 @@ void draft_prompt_lookup(std::span<const std::int32_t> context, std::int64_t max
 
 SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig& c,
                                        std::int64_t max_context, std::int64_t max_draft,
-                                       Rollback rollback)
+                                       Rollback rollback, DraftLength length)
     : w_(w),
       c_(c),
       max_draft_(max_draft),
       rollback_(rollback),
+      length_(length),
       state_(make_state(c, max_context)),
       ws_(make_workspace(c, kDefaultChunk, max_context)),
       logits_({c.vocab}),
@@ -62,6 +63,39 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
     snapshot_into(state_, snap_);  // allocate the snapshot buffers once
 }
 
+namespace {
+constexpr double kAlphaP = 0.2;     // EMA weight of each accept/reject observation
+constexpr double kAlphaCost = 0.1;  // EMA weight of each timing
+
+void ema(double& v, double x, double alpha) { v = v == 0 ? x : v + alpha * (x - v); }
+}  // namespace
+
+// Each draft token examined is one accept/reject trial.
+void SpeculativeDecoder::observe(std::int64_t accepted, std::int64_t rejected) {
+    for (std::int64_t i = 0; i < accepted; ++i) p_ += kAlphaP * (1.0 - p_);
+    for (std::int64_t i = 0; i < rejected; ++i) p_ += kAlphaP * (0.0 - p_);
+}
+
+std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap) const {
+    if (length_ == DraftLength::Fixed) return cap;
+    const double d = step_ms_ > 0 ? step_ms_ : 1.0;
+    const double s = slope_ms_ > 0 ? slope_ms_ : 0.3 * d;
+    std::int64_t best_k = 0;
+    double best = 1.0 / d;  // k = 0: one token per plain step
+    double expected = 1.0;  // 1 + p + ... + p^k
+    double pk = 1.0;
+    for (std::int64_t k = 1; k <= cap; ++k) {
+        pk *= p_;
+        expected += pk;
+        const double cost = d + s * static_cast<double>(k) + snapshot_ms_ + rollback_ms_ * (1.0 - pk);
+        if (expected / cost > best) {
+            best = expected / cost;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 void SpeculativeDecoder::prefill(std::span<const std::int32_t> prompt) {
     context_.assign(prompt.begin(), prompt.end());
     forward(w_, c_, prompt, state_, ws_, logits_.view());
@@ -72,15 +106,29 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(std::int64_t max_new, std
     std::vector<std::int32_t> out;
     while (static_cast<std::int64_t>(out.size()) < max_new) {
         const std::int32_t g = argmax(logits_.view());
+        if (shadow_ >= 0) {  // the free guess made during the last plain step
+            ++stats_.shadows;
+            stats_.shadow_hits += shadow_ == g ? 1 : 0;
+            observe(shadow_ == g ? 1 : 0, shadow_ == g ? 0 : 1);
+            shadow_ = -1;
+        }
         out.push_back(g);
         context_.push_back(g);
         if (g == eos || static_cast<std::int64_t>(out.size()) == max_new) break;
 
         const std::int64_t budget = max_new - static_cast<std::int64_t>(out.size());
-        draft_prompt_lookup(context_, std::min(max_draft_, budget), draft_);
+        const std::int64_t k = choose_k(std::min(max_draft_, budget));
+        draft_.clear();
+        if (k > 0) draft_prompt_lookup(context_, k, draft_);
         if (draft_.empty()) {
+            if (length_ == DraftLength::Adaptive) {
+                draft_prompt_lookup(context_, 1, guess_);
+                if (!guess_.empty()) shadow_ = guess_[0];
+            }
+            const auto t_step = Clock::now();
             const std::int32_t one[] = {g};
             forward(w_, c_, one, state_, ws_, logits_.view());
+            ema(step_ms_, ms_since(t_step), kAlphaCost);
             ++stats_.plain_steps;
             continue;
         }
@@ -96,18 +144,26 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(std::int64_t max_new, std
                 break;
             }
         }
-        stats_.snapshot_ms += ms_since(t0);
+        const double snap_ms = ms_since(t0);
+        stats_.snapshot_ms += snap_ms;
+        ema(snapshot_ms_, snap_ms, kAlphaCost);
 
         t0 = Clock::now();
         const TensorView p = verify_.view().slice(0, n);
         forward_verify(w_, c_, chunk_, state_, ws_, p);
-        stats_.verify_ms += ms_since(t0);
+        const double verify_ms = ms_since(t0);
+        stats_.verify_ms += verify_ms;
+        if (step_ms_ > 0) {
+            ema(slope_ms_, std::max(0.0, (verify_ms - step_ms_) / static_cast<double>(n - 1)),
+                kAlphaCost);
+        }
 
         std::int64_t a = 0;
         while (a < n - 1 && draft_[static_cast<std::size_t>(a)] == argmax(p.row(a))) ++a;
         ++stats_.verifies;
         stats_.drafted += n - 1;
         stats_.accepted += a;
+        observe(a, a < n - 1 ? 1 : 0);
         bool stop = false;
         for (std::int64_t i = 0; i < a && !stop; ++i) {
             const std::int32_t d = draft_[static_cast<std::size_t>(i)];
@@ -120,7 +176,9 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(std::int64_t max_new, std
         if (a < n - 1) {
             t0 = Clock::now();
             roll_back(chunk_, a + 1);
-            stats_.rollback_ms += ms_since(t0);
+            const double rb_ms = ms_since(t0);
+            stats_.rollback_ms += rb_ms;
+            ema(rollback_ms_, rb_ms, kAlphaCost);
             ++stats_.rollbacks;
         }
     }

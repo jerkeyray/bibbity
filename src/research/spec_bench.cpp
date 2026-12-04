@@ -45,18 +45,34 @@ void run_spec_bench(const ModelWeights& w, const ModelConfig& c,
     std::printf("| draft k | rollback | tok/s | speedup | accepted / drafted | tokens per "
                 "verify | verify ms | snapshot ms | rollback ms | same output |\n");
     std::printf("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
-    for (std::int64_t k : {3, 5, 7}) {
-        for (Rollback rb : {Rollback::Recompute, Rollback::Replay}) {
-            SpeculativeDecoder spec(w, c, ctx, k, rb);
+    struct Run {
+        std::int64_t k;
+        Rollback rb;
+        DraftLength len;
+    };
+    const Run runs[] = {
+        {3, Rollback::Recompute, DraftLength::Fixed}, {3, Rollback::Replay, DraftLength::Fixed},
+        {5, Rollback::Recompute, DraftLength::Fixed}, {5, Rollback::Replay, DraftLength::Fixed},
+        {7, Rollback::Recompute, DraftLength::Fixed}, {7, Rollback::Replay, DraftLength::Fixed},
+        {7, Rollback::Replay, DraftLength::Adaptive},
+    };
+    for (const Run& run : runs) {
+        {
+            const std::int64_t k = run.k;
+            const Rollback rb = run.rb;
+            SpeculativeDecoder spec(w, c, ctx, k, rb, run.len);
             spec.prefill(prompt);
             const std::vector<std::int32_t> got = spec.generate(max_new, kImEnd);
             const SpecStats& s = spec.stats();
             const double tps = static_cast<double>(got.size()) / (s.total_ms / 1e3);
             const double v = s.verifies > 0 ? static_cast<double>(s.verifies) : 1.0;
             const double r = s.rollbacks > 0 ? static_cast<double>(s.rollbacks) : 1.0;
-            std::printf("| %lld | %s | %.1f | %.2fx | %lld / %lld (%.0f%%) | %.2f | %.1f | %.2f | "
+            char kname[32];
+            const char* fmt = run.len == DraftLength::Adaptive ? "adaptive <= %lld" : "%lld";
+            std::snprintf(kname, sizeof(kname), fmt, static_cast<long long>(k));
+            std::printf("| %s | %s | %.1f | %.2fx | %lld / %lld (%.0f%%) | %.2f | %.1f | %.2f | "
                         "%.2f | %s |\n",
-                        static_cast<long long>(k), rollback_name(rb), tps, tps / greedy_tps,
+                        kname, rollback_name(rb), tps, tps / greedy_tps,
                         static_cast<long long>(s.accepted), static_cast<long long>(s.drafted),
                         s.drafted > 0 ? 100.0 * static_cast<double>(s.accepted) /
                                             static_cast<double>(s.drafted)
