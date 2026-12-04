@@ -70,10 +70,23 @@ void matmul(ConstTensorView x, ConstTensorView w, TensorView out) {
     }
 }
 
+namespace {
+thread_local bool g_small_batch = false;
+
+bool use_small(ConstTensorView x) {
+    return g_small_batch && x.shape(0) <= kSmallBatchMax;
+}
+}  // namespace
+
+SmallBatchScope::SmallBatchScope() : prev_(g_small_batch) { g_small_batch = true; }
+SmallBatchScope::~SmallBatchScope() { g_small_batch = prev_; }
+
 void linear(ConstTensorView x, ConstTensorView w, TensorView out) {
     BIBBITY_CHECK(x.rank() == 2 && out.rank() == 2, "linear: x [T, K], out [T, N]");
     if (x.shape(0) == 1) {
         matvec_fast(w, x.row(0), out.row(0));
+    } else if (use_small(x)) {
+        matmul_small(x, w, out);
     } else {
         matmul_fast(x, w, out);
     }
@@ -85,6 +98,8 @@ void linear(ConstTensorView x, const Weight& w, TensorView out) {
         linear(x, w.f32(), out);
     } else if (x.shape(0) == 1) {
         matvec_bf16(w.bf16(), x.row(0), out.row(0));
+    } else if (use_small(x)) {
+        matmul_small_bf16(x, w.bf16(), out);
     } else {
         matmul_bf16(x, w.bf16(), out);
     }

@@ -20,11 +20,12 @@ std::string layer_tag(std::int64_t l, const char* stage) {
 }
 
 // One chunk of at most ws.max_chunk tokens through every layer. Writes the final-norm
-// output of the chunk's last token into `last_normed` (owned by the caller), and releases
-// everything else it took from the arena.
+// output of the chunk's last token into `last_normed`, or of every token into `all_normed`
+// ([T, hidden]) if that's non-empty (both owned by the caller), and releases everything else
+// it took from the arena.
 void forward_chunk(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
                    ModelState& state, Workspace& ws, TensorView last_normed,
-                   const Observer& observe) {
+                   TensorView all_normed, const Observer& observe) {
     const auto T = static_cast<std::int64_t>(ids.size());
     Arena& arena = ws.arena;
     const Arena::Mark mark = arena.mark();
@@ -77,7 +78,11 @@ void forward_chunk(const ModelWeights& w, const ModelConfig& c, std::span<const 
         ops::rmsnorm_1p(h, w.final_norm.view(), c.rms_eps, x);
     }
     see(-1, "final_norm", x);
-    std::copy_n(x.data() + (T - 1) * c.hidden, c.hidden, last_normed.data());
+    if (all_normed.data() != nullptr) {
+        std::copy_n(x.data(), T * c.hidden, all_normed.data());
+    } else {
+        std::copy_n(x.data() + (T - 1) * c.hidden, c.hidden, last_normed.data());
+    }
     state.pos += T;
     arena.release(mark);
 }
@@ -90,8 +95,9 @@ Workspace make_workspace(const ModelConfig& c, std::int64_t max_chunk, std::int6
     ws.max_chunk = max_chunk;
     ws.max_context = max_context;
     ws.positions.assign(static_cast<std::size_t>(max_chunk), 0);
-    // h, x, y for a chunk, the final-norm row, plus the biggest layer's temporaries.
-    const std::int64_t floats = 3 * max_chunk * c.hidden + c.hidden + 8 * 32 +
+    // h, x, y for a chunk, the final-norm rows (one, or up to kSmallBatchMax for
+    // forward_verify), plus the biggest layer's temporaries.
+    const std::int64_t floats = 3 * max_chunk * c.hidden + ops::kSmallBatchMax * c.hidden + 8 * 32 +
                                 layers::layer_arena_floats(c, max_chunk, max_context);
     ws.arena = Arena(floats);
     return ws;
@@ -113,7 +119,7 @@ void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::i
         const std::int64_t n = std::min(ws.max_chunk, T - start);
         forward_chunk(w, c,
                       ids.subspan(static_cast<std::size_t>(start), static_cast<std::size_t>(n)),
-                      state, ws, last, observe);
+                      state, ws, last, TensorView(), observe);
     }
     {
         // Tied output layer: logits = embed · h_last. The embedding table is [vocab, hidden],
@@ -125,6 +131,26 @@ void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::i
         } else {
             ops::matvec_fast(w.embed.f32(), last, logits);
         }
+    }
+    ws.arena.release(mark);
+}
+
+void forward_verify(const ModelWeights& w, const ModelConfig& c,
+                    std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
+                    TensorView logits) {
+    const auto T = static_cast<std::int64_t>(ids.size());
+    BIBBITY_CHECK(T > 0 && T <= ops::kSmallBatchMax && T <= ws.max_chunk,
+                  "forward_verify: 1 to kSmallBatchMax tokens, within the workspace's chunk");
+    BIBBITY_CHECK(logits.rank() == 2 && logits.shape(0) == T && logits.shape(1) == c.vocab,
+                  "forward_verify: logits must be [T, vocab]");
+    BIBBITY_CHECK(state.pos + T <= ws.max_context, "forward: past the workspace's max context");
+    const ops::SmallBatchScope one_token_arithmetic;
+    const Arena::Mark mark = ws.arena.mark();
+    const TensorView normed = ws.arena.alloc({T, c.hidden});
+    forward_chunk(w, c, ids, state, ws, TensorView(), normed, {});
+    {
+        BIBBITY_TRACE("lm_head", w.embed.bytes());
+        ops::linear(normed, w.embed, logits);
     }
     ws.arena.release(mark);
 }

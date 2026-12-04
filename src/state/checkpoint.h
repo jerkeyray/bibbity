@@ -25,6 +25,10 @@ struct StateCheckpoint {
 // Copy the DeltaNet states out of `s` (allocates; prefill-time only).
 StateCheckpoint save_checkpoint(const ModelState& s);
 
+// Copy the DeltaNet states of `s` into `dst`, reusing dst's buffers after the first call
+// (no allocation then). For a snapshot taken every speculative decoding step.
+void snapshot_into(const ModelState& s, StateCheckpoint& dst);
+
 // Copy a checkpoint's DeltaNet states into `s` (no allocation) and set s.pos. The caller
 // restores the attention layers' KV for [0, ckpt.pos) separately.
 void restore_checkpoint(const StateCheckpoint& ckpt, ModelState& s);

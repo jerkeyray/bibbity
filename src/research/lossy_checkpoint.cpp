@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "layers/delta_rule.h"
 #include "model/forward.h"
 #include "ops/ops.h"
 #include "runtime/check.h"
@@ -196,26 +197,7 @@ void replay_heads(ModelState& s, const HeadMask& replay, std::int64_t tokens, bo
                 const float* vt = e.data() + Dk;
                 const float dec = e[static_cast<std::size_t>(Dk + Dv)];
                 const float bt = e[static_cast<std::size_t>(Dk + Dv + 1)];
-                // The same update as layers/deltanet.cpp, in the same order, so a full replay
-                // reproduces the state exactly.
-                std::fill(rc.begin(), rc.end(), 0.0f);
-                for (std::int64_t i = 0; i < Dk; ++i) {
-                    float* row = S + i * Dv;
-                    for (std::int64_t j = 0; j < Dv; ++j) {
-                        row[j] *= dec;
-                        rc[static_cast<std::size_t>(j)] += row[j] * kt[i];
-                    }
-                }
-                for (std::int64_t j = 0; j < Dv; ++j) {
-                    const auto u = static_cast<std::size_t>(j);
-                    rc[u] = (vt[j] - rc[u]) * bt;
-                }
-                for (std::int64_t i = 0; i < Dk; ++i) {
-                    float* row = S + i * Dv;
-                    for (std::int64_t j = 0; j < Dv; ++j) {
-                        row[j] += kt[i] * rc[static_cast<std::size_t>(j)];
-                    }
-                }
+                layers::delta_rule_update(S, kt, vt, dec, bt, rc.data(), Dk, Dv);
             }
         }
     }

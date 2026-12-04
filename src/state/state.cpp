@@ -34,6 +34,7 @@ void enable_recurrence_log(ModelState& s, std::int64_t tokens) {
         const std::int64_t heads = d.s.shape(0);
         const std::int64_t width = d.s.shape(1) + d.s.shape(2) + 2;
         d.log = Tensor::zeros({tokens, heads, width});
+        d.conv_log = Tensor::zeros({tokens, d.conv.shape(1)});
         d.logged = 0;
     }
 }
@@ -48,6 +49,7 @@ ModelState clone_state(const ModelState& s) {
             c.delta[l].conv = s.delta[l].conv.clone();
             c.delta[l].s = s.delta[l].s.clone();
             if (!s.delta[l].log.empty()) c.delta[l].log = s.delta[l].log.clone();
+            if (!s.delta[l].conv_log.empty()) c.delta[l].conv_log = s.delta[l].conv_log.clone();
             c.delta[l].logged = s.delta[l].logged;
         }
         if (!s.kv[l].k.empty()) {

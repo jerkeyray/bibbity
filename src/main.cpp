@@ -12,6 +12,7 @@
 //   bibbity prefix-bench <model_dir> <ids_file>        prefix-cache checkpoint policies
 //   bibbity prefix-evict <model_dir> <ids_file>        eviction rules x budgets (simulated)
 //   bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  drift from bf16/ragged checkpoints
+//   bibbity spec-bench <model_dir> <ids_file> [n]      speculative decoding vs greedy
 //
 // Tokenization is in Python:
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B prompt.txt > ids.txt
@@ -37,6 +38,7 @@
 #include "model/weights.h"
 #include "research/lossy_checkpoint.h"
 #include "research/prefix_bench.h"
+#include "research/spec_bench.h"
 #include "runtime/trace.h"
 #include "sample/sampler.h"
 #include "state/state.h"
@@ -402,6 +404,18 @@ int cmd_lossy_ckpt(const std::string& dir, const std::string& calib_path,
     return 0;
 }
 
+int cmd_spec_bench(const std::string& dir, const std::string& ids_path, std::int64_t n) {
+    const std::vector<std::int32_t> prompt = read_ids(ids_path);
+    if (prompt.empty()) {
+        std::fprintf(stderr, "error: no token ids in %s\n", ids_path.c_str());
+        return 1;
+    }
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    run_spec_bench(m->w, m->cfg, prompt, n);
+    return 0;
+}
+
 int usage() {
     std::fprintf(stderr,
                  "usage:\n"
@@ -414,7 +428,8 @@ int usage() {
                  "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n"
                  "  bibbity prefix-bench <model_dir> <ids_file>  (ids: >= 2,600 tokens of text)\n"
                  "  bibbity prefix-evict <model_dir> <ids_file>  (ids: >= 3,900; simulated)\n"
-                 "  bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  (eval: >= 3,232 ids)\n");
+                 "  bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  (eval: >= 3,232 ids)\n"
+                 "  bibbity spec-bench <model_dir> <ids_file> [n]  (default 128 new tokens)\n");
     return 2;
 }
 
@@ -466,6 +481,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_generate(dir, argv[3], n, with_trace, sp);
+    }
+    if (cmd == "spec-bench" && argc >= 4) {
+        return cmd_spec_bench(dir, argv[3], argc >= 5 ? std::atoll(argv[4]) : 128);
     }
     if (cmd == "lossy-ckpt" && argc >= 5) {
         return cmd_lossy_ckpt(dir, argv[3], argv[4]);

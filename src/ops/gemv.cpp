@@ -180,6 +180,83 @@ void gemv(const typename L::T* pw, std::int64_t n, std::int64_t k, const float* 
     pool.run(tasks, task);
 }
 
+// ---- Small batches (speculative decoding's verification) ----------------------------------
+// out[t] = w x[t] for a few tokens, reading each weight row once for all of them. Each token
+// keeps its own 4 accumulators and is reduced by finish(), exactly like row1 (which sums in
+// the same order as rows4), so out[t] is bit-identical to a one-token GEMV of x[t].
+
+// One weight row against G tokens (G <= 4: 4G accumulators + 4 weight registers fit in 32).
+template <class L, int G>
+void row_tokens(const typename L::T* w, const float* x, std::int64_t k, float* y,
+                std::int64_t y_stride) {
+    float32x4_t acc[G][4];
+    for (int t = 0; t < G; ++t) {
+        for (int v = 0; v < 4; ++v) acc[t][v] = vdupq_n_f32(0);
+    }
+    const std::int64_t kv = k - k % kStep;
+    for (std::int64_t j = 0; j < kv; j += kStep) {
+        float32x4_t wv[4];
+        L::load16(w + j, wv[0], wv[1], wv[2], wv[3]);
+        for (int t = 0; t < G; ++t) {
+            const float* xt = x + t * k + j;
+            for (int v = 0; v < 4; ++v) {
+                acc[t][v] = vfmaq_f32(acc[t][v], wv[v], vld1q_f32(xt + 4 * v));
+            }
+        }
+    }
+    for (int t = 0; t < G; ++t) {
+        y[t * y_stride] =
+            finish<L>(acc[t][0], acc[t][1], acc[t][2], acc[t][3], w, x + t * k, kv, k);
+    }
+}
+
+// Rows [r0, r1) for M tokens: x [M, k], y [M, n] (row stride n).
+template <class L>
+void rows_tokens(const typename L::T* w, const float* x, std::int64_t m, std::int64_t k,
+                 float* y, std::int64_t n, std::int64_t r0, std::int64_t r1) {
+    for (std::int64_t r = r0; r < r1; ++r) {
+        const typename L::T* wr = w + r * k;
+        for (std::int64_t t = 0; t < m; t += 4) {
+            const float* xt = x + t * k;
+            float* yt = y + t * n + r;
+            switch (std::min<std::int64_t>(4, m - t)) {
+                case 1: row_tokens<L, 1>(wr, xt, k, yt, n); break;
+                case 2: row_tokens<L, 2>(wr, xt, k, yt, n); break;
+                case 3: row_tokens<L, 3>(wr, xt, k, yt, n); break;
+                default: row_tokens<L, 4>(wr, xt, k, yt, n); break;
+            }
+        }
+    }
+}
+
+template <class L>
+void gemv_tokens(const typename L::T* pw, std::int64_t n, std::int64_t k, const float* px,
+                 std::int64_t m, float* py) {
+    sched::ThreadPool& pool = sched::pool();
+    const auto bytes = n * k * static_cast<std::int64_t>(sizeof(typename L::T));
+    if (bytes < kParallelMinBytes || pool.size() == 1 || n < 2 * kMinTaskRows) {
+        rows_tokens<L>(pw, px, m, k, py, n, 0, n);
+        return;
+    }
+    const std::int64_t want = static_cast<std::int64_t>(pool.size()) * 4;
+    const std::int64_t per = std::max(kMinTaskRows, (n + want - 1) / want);
+    const auto tasks = static_cast<int>((n + per - 1) / per);
+    auto task = [&](int t) {
+        const std::int64_t r0 = static_cast<std::int64_t>(t) * per;
+        rows_tokens<L>(pw, px, m, k, py, n, r0, std::min(n, r0 + per));
+    };
+    pool.run(tasks, task);
+}
+
+void check_small(ConstTensorView x, std::int64_t n, std::int64_t k, TensorView out) {
+    BIBBITY_CHECK(x.rank() == 2 && out.rank() == 2, "matmul_small: x [M, K], out [M, N]");
+    BIBBITY_CHECK(x.is_contiguous() && out.is_contiguous(), "matmul_small needs contiguous views");
+    BIBBITY_CHECK(x.shape(1) == k, "matmul_small: x and w must have the same K");
+    BIBBITY_CHECK(out.shape(0) == x.shape(0) && out.shape(1) == n, "matmul_small: out [M, N]");
+    BIBBITY_CHECK(!detail::overlaps(x.data(), x.numel(), out.data(), out.numel()),
+                  "matmul_small: out must not overlap x");
+}
+
 void check_xy(std::int64_t n, std::int64_t k, ConstTensorView x, TensorView y,
               const void* w_begin, std::int64_t w_bytes) {
     BIBBITY_CHECK(x.rank() == 1 && y.rank() == 1, "matvec: x must be [K], y [N]");
@@ -208,6 +285,17 @@ void matvec_fast(ConstTensorView w, ConstTensorView x, TensorView y) {
 void matvec_bf16(Bf16Matrix w, ConstTensorView x, TensorView y) {
     check_xy(w.rows, w.cols, x, y, w.data, w.rows * w.cols * 2);
     gemv<Bf16Load>(w.data, w.rows, w.cols, x.data(), y.data());
+}
+
+void matmul_small(ConstTensorView x, ConstTensorView w, TensorView out) {
+    BIBBITY_CHECK(w.rank() == 2 && w.is_contiguous(), "matmul_small: w must be [N, K]");
+    check_small(x, w.shape(0), w.shape(1), out);
+    gemv_tokens<F32Load>(w.data(), w.shape(0), w.shape(1), x.data(), x.shape(0), out.data());
+}
+
+void matmul_small_bf16(ConstTensorView x, Bf16Matrix w, TensorView out) {
+    check_small(x, w.rows, w.cols, out);
+    gemv_tokens<Bf16Load>(w.data, w.rows, w.cols, x.data(), x.shape(0), out.data());
 }
 
 }  // namespace bibbity::ops

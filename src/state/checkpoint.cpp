@@ -26,6 +26,23 @@ StateCheckpoint save_checkpoint(const ModelState& s) {
     return c;
 }
 
+void snapshot_into(const ModelState& s, StateCheckpoint& dst) {
+    if (dst.delta.size() != s.delta.size()) dst.delta.resize(s.delta.size());
+    dst.pos = s.pos;
+    for (std::size_t l = 0; l < s.delta.size(); ++l) {
+        const DeltaNetState& from = s.delta[l];
+        DeltaNetState& to = dst.delta[l];
+        if (from.s.empty()) continue;
+        if (to.s.empty()) {
+            to.s = from.s.clone();
+            to.conv = from.conv.clone();
+            continue;
+        }
+        std::copy_n(from.s.data(), from.s.numel(), to.s.data());
+        std::copy_n(from.conv.data(), from.conv.numel(), to.conv.data());
+    }
+}
+
 void restore_checkpoint(const StateCheckpoint& ckpt, ModelState& s) {
     BIBBITY_CHECK(ckpt.delta.size() == s.delta.size(), "restore_checkpoint: layer count differs");
     for (std::size_t l = 0; l < s.delta.size(); ++l) {

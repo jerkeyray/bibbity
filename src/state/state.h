@@ -31,7 +31,8 @@ struct DeltaNetState {
     // by replaying those tokens (research/lossy_checkpoint.h). Filled by the layer when
     // allocated (enable_recurrence_log).
     Tensor log;
-    std::int64_t logged = 0;  // tokens written to the log so far
+    Tensor conv_log;          // [R, qkv_dim]: the same tokens' pre-conv inputs, for the conv state
+    std::int64_t logged = 0;  // tokens written to the logs so far
 };
 
 

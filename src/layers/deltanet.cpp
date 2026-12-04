@@ -57,6 +57,15 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
     {
         BIBBITY_TRACE("dnet.conv", (2 * (K - 1 + T) * C + C * K) * 4);
         ops::conv1d_causal(xc, w.conv.view(), conv);
+        if (!state.conv_log.empty()) {
+            // Record each new token's pre-conv input, so the conv state can be rebuilt at
+            // any logged position.
+            const std::int64_t R = state.conv_log.shape(0);
+            for (std::int64_t t = 0; t < T; ++t) {
+                std::copy_n(xc.data() + (K - 1 + t) * C, C,
+                            state.conv_log.data() + ((state.logged + t) % R) * C);
+            }
+        }
         // The last K-1 inputs become the state for the next call.
         std::memcpy(state.conv.data(), xc.data() + T * C,
                     static_cast<std::size_t>((K - 1) * C) * sizeof(float));

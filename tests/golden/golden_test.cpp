@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <numeric>
@@ -32,6 +33,7 @@
 #include "loader/safetensors.h"
 #include "model/forward.h"
 #include "model/prefix_prefill.h"
+#include "model/speculative.h"
 #include "model/weights.h"
 #include "ops/ops.h"
 #include "research/lossy_checkpoint.h"
@@ -569,6 +571,87 @@ TEST(E2E, RecurrenceReplayIsExact) {
             ASSERT_EQ(got.data()[i], want.data()[i]) << "layer " << l << ", element " << i;
         }
     }
+}
+
+// Speculative decoding verifies drafts with exactly the arithmetic of one-token decode steps
+// and rolls the state back exactly, so it must produce greedy's tokens, and end in greedy's
+// state bit for bit: every DeltaNet matrix, conv row and KV entry. Both rollbacks, two
+// draft lengths, two prompts; the drafts must actually get accepted and rejected.
+TEST(E2E, SpeculativeEqualsGreedy) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("code"), m);
+    const ModelConfig& c = m->cfg;
+    constexpr std::int64_t kNew = 48;
+    std::int64_t accepted = 0;
+    std::int64_t rollbacks = 0;
+    for (const char* prompt_name : {"code", "long_context"}) {
+        Golden G(prompt_name);
+        const std::vector<std::int32_t> prompt = G.ids("tokens");
+        const auto ctx = static_cast<std::int64_t>(prompt.size()) + kNew + 8;
+
+        // Greedy reference: prefill, then one-token steps.
+        Workspace ws = make_workspace(c, kDefaultChunk, ctx);
+        Tensor logits({c.vocab});
+        ModelState greedy_state = make_state(c, ctx);
+        forward(m->w, c, prompt, greedy_state, ws, logits.view());
+        std::vector<std::int32_t> greedy;
+        while (static_cast<std::int64_t>(greedy.size()) < kNew) {
+            greedy.push_back(argmax(logits.view()));
+            if (greedy.back() == kImEnd || static_cast<std::int64_t>(greedy.size()) == kNew) break;
+            const std::int32_t one[] = {greedy.back()};
+            forward(m->w, c, one, greedy_state, ws, logits.view());
+        }
+
+        for (Rollback rb : {Rollback::Recompute, Rollback::Replay}) {
+            for (std::int64_t k : {4, 7}) {
+                SCOPED_TRACE(::testing::Message() << prompt_name << ", " << rollback_name(rb)
+                                                  << ", k " << k);
+                SpeculativeDecoder spec(m->w, c, ctx, k, rb);
+                spec.prefill(prompt);
+                const std::vector<std::int32_t> got = spec.generate(kNew, kImEnd);
+                ASSERT_EQ(got, greedy);
+                accepted += spec.stats().accepted;
+                rollbacks += spec.stats().rollbacks;
+
+                // Bring a greedy state to the same position by one-token steps, then compare.
+                const ModelState& s = spec.state();
+                ModelState want = make_state(c, ctx);
+                forward(m->w, c, prompt, want, ws, logits.view());
+                for (std::int64_t i = 0; want.pos < s.pos; ++i) {
+                    const std::int32_t one[] = {got[static_cast<std::size_t>(i)]};
+                    forward(m->w, c, one, want, ws, logits.view());
+                }
+                ASSERT_EQ(want.pos, s.pos);
+                for (std::size_t l = 0; l < s.delta.size(); ++l) {
+                    if (s.delta[l].s.empty()) {
+                        ASSERT_EQ(s.kv[l].len, want.kv[l].len) << "layer " << l;
+                        const auto row = static_cast<std::size_t>(s.kv[l].head_dim()) * 4;
+                        for (std::int64_t p = 0; p < s.kv[l].len; ++p) {
+                            for (std::int64_t h = 0; h < s.kv[l].kv_heads(); ++h) {
+                                ASSERT_EQ(std::memcmp(s.kv[l].key(p, h), want.kv[l].key(p, h), row),
+                                          0) << "key, layer " << l << ", pos " << p;
+                                ASSERT_EQ(std::memcmp(s.kv[l].value(p, h), want.kv[l].value(p, h),
+                                                      row),
+                                          0) << "value, layer " << l << ", pos " << p;
+                            }
+                        }
+                        continue;
+                    }
+                    ASSERT_EQ(std::memcmp(s.delta[l].s.data(), want.delta[l].s.data(),
+                                          static_cast<std::size_t>(s.delta[l].s.numel()) * 4), 0)
+                        << "DeltaNet state, layer " << l;
+                    ASSERT_EQ(std::memcmp(s.delta[l].conv.data(), want.delta[l].conv.data(),
+                                          static_cast<std::size_t>(s.delta[l].conv.numel()) * 4), 0)
+                        << "conv state, layer " << l;
+                }
+            }
+        }
+    }
+    EXPECT_GT(accepted, 0) << "no draft was ever accepted: the test didn't exercise anything";
+    EXPECT_GT(rollbacks, 0) << "no draft was ever rejected: rollback wasn't exercised";
 }
 
 TEST(Layers, ShortChat) {

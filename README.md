@@ -22,6 +22,7 @@ bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML f
 - sampling (temperature, top-k, top-p, presence penalty) with a portable seeded RNG
 - zero heap allocations per decode step
 - a prefix cache for the hybrid model: a radix tree of KV plus DeltaNet state checkpoints, with eviction
+- speculative decoding (prompt-lookup drafts) that rolls the DeltaNet state back exactly; output identical to greedy
 
 Every fast kernel is tested against a naive one, and the model layer by layer against Hugging Face.
 
@@ -32,6 +33,10 @@ A transformer can reuse a cached prefix from any position. A hybrid can only res
 - checkpoint where requests branch, not on a fixed grid: 5–7× more reuse per MB
 - under a memory budget, evict by tokens saved × uses ÷ age: within 6 points of an unlimited cache on 16% of the memory
 - store checkpoints in bf16, and rebuild fast-forgetting heads from a short replay log: 43% of the size, no change in output
+
+## Speculative decoding with state rollback
+
+A DeltaNet layer can't un-see a rejected draft token. Restoring a snapshot and replaying only the delta rule for the kept tokens rolls it back exactly in ~1.5 ms, 15–20× cheaper than recomputing them. On an edit-style prompt decoding is 2.3–2.7× faster than greedy with identical output ([notes](docs/notes/speculative-decoding.md)).
 
 ## Build
 

@@ -64,6 +64,14 @@ They take a file of token ids (one per line), e.g. `golden/long_4k/tokens.npy` w
 ./build/release/bibbity lossy-ckpt models/Qwen3.5-0.8B calib.txt ids.txt  # drift from bf16 / ragged checkpoints
 ```
 
+## Speculative decoding
+
+```bash
+./build/release/bibbity spec-bench models/Qwen3.5-0.8B /tmp/ids.txt 128   # greedy vs prompt-lookup drafts, both rollbacks
+```
+
+The prompt is a token-id file as for `generate`. Prompt lookup helps when the answer repeats the prompt (editing, quoting, code changes).
+
 ## Environment
 
 | Variable | Effect |

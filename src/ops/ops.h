@@ -72,6 +72,30 @@ void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out);
 void matvec_bf16(Bf16Matrix w, ConstTensorView x, TensorView y);
 void matmul_bf16(ConstTensorView x, Bf16Matrix w, TensorView out);
 
+// out = x wᵀ for a few tokens (src/ops/gemv.cpp), reading each weight row once for all of
+// them. Row t of out is bit-identical to matvec_fast(w, x[t]) (or matvec_bf16): the same
+// summation order per token. For speculative decoding's verification, where checking k
+// guessed tokens must give exactly the logits k decode steps would.
+void matmul_small(ConstTensorView x, ConstTensorView w, TensorView out);
+void matmul_small_bf16(ConstTensorView x, Bf16Matrix w, TensorView out);
+
+// Most tokens linear() sends to matmul_small while a SmallBatchScope is alive.
+inline constexpr std::int64_t kSmallBatchMax = 8;
+
+// While one is alive on a thread, linear() sends 2..kSmallBatchMax tokens to matmul_small
+// instead of the GEMM, so a short chunk computes each token exactly as a decode step would.
+// Off by default: prefill keeps the GEMM (and its chunk-size-independent results).
+class SmallBatchScope {
+  public:
+    SmallBatchScope();
+    ~SmallBatchScope();
+    SmallBatchScope(const SmallBatchScope&) = delete;
+    SmallBatchScope& operator=(const SmallBatchScope&) = delete;
+
+  private:
+    bool prev_;
+};
+
 // out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec_fast, T > 1
 // (prefill) → matmul_fast. Every linear layer goes through here. The two sum in different
 // orders, so one token through matvec_fast and the same token inside a prefill don't give
