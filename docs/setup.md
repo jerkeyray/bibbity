@@ -43,6 +43,17 @@ uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B --dec
 
 Greedy by default. `--recommended` is Qwen3.5's text setting (temperature 1.0, top-k 20, presence penalty 2.0); `--temp`, `--top-k`, `--top-p`, `--presence` and `--seed` set them one by one. `--trace` prints time, bytes and GB/s per op for the decode steps.
 
+## Chat
+
+```bash
+uv run --project tools python tools/chat.py models/Qwen3.5-0.8B
+uv run --project tools python tools/chat.py models/Qwen3.5-0.8B --sample --system "Be brief."
+```
+
+Greedy by default, with speculative decoding; `--sample` uses Qwen's recommended sampling. `--ctx` caps the conversation length (default 8192 tokens), `--max-new` the reply length. In the chat: `/reset`, `/system <text>`, `/stats`, `/quit`. After each reply a line shows the speed and how many conversation tokens were reused from earlier turns vs computed.
+
+The script renders the conversation with the chat template and streams text; the engine runs as `bibbity chat-worker`, which keeps the model and the conversation in memory and talks a line protocol on stdin/stdout (documented in `src/main.cpp`).
+
 ## Measure
 
 ```bash

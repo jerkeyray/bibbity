@@ -1,5 +1,6 @@
 #include "state/state.h"
 
+#include <algorithm>
 #include <numeric>
 
 namespace bibbity {
@@ -25,6 +26,16 @@ ModelState make_state(const ModelConfig& c, std::int64_t max_context) {
         }
     }
     return st;
+}
+
+void reset_state(ModelState& s) {
+    s.pos = 0;
+    for (KVCache& kv : s.kv) kv.len = 0;
+    for (DeltaNetState& d : s.delta) {
+        if (d.s.empty()) continue;
+        std::fill_n(d.s.data(), d.s.numel(), 0.0f);
+        std::fill_n(d.conv.data(), d.conv.numel(), 0.0f);
+    }
 }
 
 void enable_recurrence_log(ModelState& s, std::int64_t tokens) {

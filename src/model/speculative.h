@@ -27,12 +27,14 @@
 // (E2E.SpeculativeEqualsGreedy).
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
 #include "loader/config.h"
 #include "model/forward.h"
 #include "model/weights.h"
+#include "sample/sampler.h"
 #include "state/checkpoint.h"
 #include "state/state.h"
 
@@ -72,11 +74,29 @@ class SpeculativeDecoder {
 
     void prefill(std::span<const std::int32_t> prompt);
 
-    // Greedy-decode up to max_new tokens (stops after eos), drafting as it goes.
-    std::vector<std::int32_t> generate(std::int64_t max_new, std::int32_t eos);
+    // Greedy-decode up to max_new tokens (stops after eos), drafting as it goes. on_token, if
+    // set, is called with each token as soon as it's certain (for streaming).
+    std::vector<std::int32_t> generate(std::int64_t max_new, std::int32_t eos,
+                                       const std::function<void(std::int32_t)>& on_token = {});
+
+    // Plain decode steps with a sampler instead (speculation only applies to greedy).
+    std::vector<std::int32_t> generate_sampled(
+        std::int64_t max_new, std::int32_t eos, Sampler& sampler,
+        const std::function<void(std::int32_t)>& on_token = {});
 
     const ModelState& state() const { return state_; }
     const SpecStats& stats() const { return stats_; }
+
+    // For callers that prefill the state themselves (ChatSession): the state, the workspace,
+    // the logits generate() starts from, and the tokens the drafter searches (the state must
+    // have absorbed all of them).
+    ModelState& mutable_state() { return state_; }
+    Workspace& workspace() { return ws_; }
+    TensorView logits() { return logits_.view(); }
+    const std::vector<std::int32_t>& context() const { return context_; }
+    void set_context(std::span<const std::int32_t> tokens) {
+        context_.assign(tokens.begin(), tokens.end());
+    }
 
   private:
     void roll_back(std::span<const std::int32_t> chunk, std::int64_t keep);

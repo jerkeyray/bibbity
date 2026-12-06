@@ -70,6 +70,10 @@ struct ModelState {
 // positions (rounded up to whole blocks).
 ModelState make_state(const ModelConfig& c, std::int64_t max_context);
 
+// Back to an empty sequence without reallocating: position 0, empty KV caches, zero DeltaNet
+// state and conv rows.
+void reset_state(ModelState& s);
+
 // Allocate every DeltaNet layer's recurrence log with room for the last `tokens` tokens.
 void enable_recurrence_log(ModelState& s, std::int64_t tokens);
 

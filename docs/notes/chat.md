@@ -1,0 +1,6 @@
+# Chat
+
+- **The template rewrites history:** Qwen's chat template drops the empty thinking tags from earlier assistant replies. So turn 2's tokens match what the engine computed in turn 1 only up to `<|im_start|>assistant\n`, and the previous reply has to be recomputed every turn, however much is cached.
+- **One snapshot is enough:** a chat is one conversation, not many requests sharing prefixes, so the engine keeps the conversation's KV cache in place and saves the DeltaNet state once per turn, exactly where the assistant's turn starts. The next turn restores it, trims the KV cache to the same position, and prefills only the previous reply and the new message. No copies of the KV cache, one 20 MB snapshot.
+- **Still exact:** chunked prefill and the snapshot are exact, so a turn's reply is identical to computing the whole conversation from scratch. Tested over three turns: a first one, one that resumes from the snapshot, one that just continues. Skipping the snapshot restore fails the test.
+- **Streaming text needs care:** a multi-byte character (an emoji, most non-Latin text) can be split across tokens, and decoding a partial one gives U+FFFD. The front end decodes the whole reply so far and holds back a trailing U+FFFD until the rest of the character arrives.

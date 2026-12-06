@@ -23,6 +23,7 @@ bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML f
 - zero heap allocations per decode step
 - a prefix cache for the hybrid model: a radix tree of KV plus DeltaNet state checkpoints, with eviction
 - speculative decoding (prompt-lookup drafts) that rolls the DeltaNet state back exactly; output identical to greedy
+- a terminal chat that keeps the conversation's state between turns and streams replies
 
 Every fast kernel is tested against a naive one, and the model layer by layer against Hugging Face.
 
@@ -42,6 +43,7 @@ A DeltaNet layer can't un-see a rejected draft token. Restoring a snapshot and r
 
 ```bash
 cmake --workflow --preset release
+uv run --project tools python tools/chat.py models/Qwen3.5-0.8B
 ```
 
 Model download, tests and every command: [docs/setup.md](docs/setup.md). Measured machine limits: [docs/machine-profile.md](docs/machine-profile.md). Notes on what each part taught: [docs/notes](docs/notes).

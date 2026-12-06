@@ -102,7 +102,29 @@ void SpeculativeDecoder::prefill(std::span<const std::int32_t> prompt) {
     forward(w_, c_, prompt, state_, ws_, logits_.view());
 }
 
-std::vector<std::int32_t> SpeculativeDecoder::generate(std::int64_t max_new, std::int32_t eos) {
+std::vector<std::int32_t> SpeculativeDecoder::generate_sampled(
+    std::int64_t max_new, std::int32_t eos, Sampler& sampler,
+    const std::function<void(std::int32_t)>& on_token) {
+    const auto t_start = Clock::now();
+    std::vector<std::int32_t> out;
+    while (static_cast<std::int64_t>(out.size()) < max_new) {
+        const std::int32_t g = sampler.sample(logits_.view());
+        sampler.observe(g);
+        out.push_back(g);
+        context_.push_back(g);
+        if (on_token) on_token(g);
+        if (on_token) on_token(g);
+        if (g == eos || static_cast<std::int64_t>(out.size()) == max_new) break;
+        const std::int32_t one[] = {g};
+        forward(w_, c_, one, state_, ws_, logits_.view());
+        ++stats_.plain_steps;
+    }
+    stats_.total_ms += ms_since(t_start);
+    return out;
+}
+
+std::vector<std::int32_t> SpeculativeDecoder::generate(
+    std::int64_t max_new, std::int32_t eos, const std::function<void(std::int32_t)>& on_token) {
     const auto t_start = Clock::now();
     std::vector<std::int32_t> out;
     while (static_cast<std::int64_t>(out.size()) < max_new) {
@@ -115,6 +137,7 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(std::int64_t max_new, std
         }
         out.push_back(g);
         context_.push_back(g);
+        if (on_token) on_token(g);
         if (g == eos || static_cast<std::int64_t>(out.size()) == max_new) break;
 
         const std::int64_t budget = max_new - static_cast<std::int64_t>(out.size());
@@ -170,6 +193,7 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(std::int64_t max_new, std
             const std::int32_t d = draft_[static_cast<std::size_t>(i)];
             out.push_back(d);
             context_.push_back(d);
+            if (on_token) on_token(d);
             stop = d == eos;
         }
         std::copy_n(p.row(a).data(), c_.vocab, logits_.data());

@@ -13,6 +13,8 @@
 //   bibbity prefix-evict <model_dir> <ids_file>        eviction rules x budgets (simulated)
 //   bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  drift from bf16/ragged checkpoints
 //   bibbity spec-bench <model_dir> <ids_file> [n]      speculative decoding vs greedy
+//   bibbity chat-worker <model_dir> [--ctx N] [--sample] [--seed S]
+//                                                      engine side of tools/chat.py (line protocol)
 //
 // Tokenization is in Python:
 //   uv run --project tools python tools/tokenize_prompt.py models/Qwen3.5-0.8B prompt.txt > ids.txt
@@ -27,6 +29,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <optional>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,6 +39,7 @@
 #include "counting/alloc_counter.h"
 #include "loader/config.h"
 #include "loader/safetensors.h"
+#include "model/chat.h"
 #include "model/forward.h"
 #include "model/weights.h"
 #include "research/lossy_checkpoint.h"
@@ -416,6 +422,79 @@ int cmd_spec_bench(const std::string& dir, const std::string& ids_path, std::int
     return 0;
 }
 
+// The engine side of tools/chat.py: keeps the model and the conversation in memory and talks
+// a line protocol on stdin/stdout.
+//   <- READY <vocab> <ctx>
+//   -> TURN <max_new> <eos> <header_end> <n> <id> x n   whole conversation, rendered
+//   <- T <id>                                          each reply token, as it's decided
+//   <- END <eos|length> <tokens> <prefilled> <reused> <prefill_ms> <decode_ms> <drafted> <accepted>
+//   <- ERR <message>
+//   -> RESET   <- OK          forget the conversation
+//   -> QUIT
+int cmd_chat_worker(const std::string& dir, std::int64_t ctx, bool sample, std::uint64_t seed) {
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    std::optional<SamplingParams> sampling;
+    if (sample) sampling = qwen_recommended(seed);
+    ChatSession session(m->w, m->cfg, ctx, sampling);
+    std::printf("READY %lld %lld\n", static_cast<long long>(m->cfg.vocab),
+                static_cast<long long>(ctx));
+    std::fflush(stdout);
+
+    std::string line;
+    std::vector<std::int32_t> ids;
+    while (std::getline(std::cin, line)) {
+        std::istringstream in(line);
+        std::string cmd;
+        in >> cmd;
+        if (cmd == "QUIT") break;
+        if (cmd == "RESET") {
+            session.reset();
+            std::printf("OK\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd != "TURN") {
+            std::printf("ERR unknown command %s\n", cmd.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        long long max_new = 0;
+        long long eos = 0;
+        long long header_end = 0;
+        long long n = 0;
+        in >> max_new >> eos >> header_end >> n;
+        ids.clear();
+        for (long long i = 0, id = 0; i < n && in >> id; ++i) {
+            ids.push_back(static_cast<std::int32_t>(id));
+        }
+        bool bad = !in || n <= 0 || max_new <= 0 || static_cast<long long>(ids.size()) != n;
+        for (std::int32_t id : ids) bad = bad || id < 0 || id >= m->cfg.vocab;
+        if (bad) {
+            std::printf("ERR malformed TURN\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (n + max_new > ctx) {
+            std::printf("ERR context %lld + %lld > %lld\n", n, max_new,
+                        static_cast<long long>(ctx));
+            std::fflush(stdout);
+            continue;
+        }
+        const TurnStats ts = session.turn(ids, header_end, max_new, static_cast<std::int32_t>(eos),
+                                          [](std::int32_t token) {
+                                              std::printf("T %d\n", token);
+                                              std::fflush(stdout);
+                                          });
+        std::printf("END %s %lld %lld %lld %.1f %.1f %lld %lld\n", ts.ended ? "eos" : "length",
+                    static_cast<long long>(ts.tokens), static_cast<long long>(ts.prefilled),
+                    static_cast<long long>(ts.reused), ts.prefill_ms, ts.decode_ms,
+                    static_cast<long long>(ts.drafted), static_cast<long long>(ts.accepted));
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 int usage() {
     std::fprintf(stderr,
                  "usage:\n"
@@ -429,7 +508,9 @@ int usage() {
                  "  bibbity prefix-bench <model_dir> <ids_file>  (ids: >= 2,600 tokens of text)\n"
                  "  bibbity prefix-evict <model_dir> <ids_file>  (ids: >= 3,900; simulated)\n"
                  "  bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  (eval: >= 3,232 ids)\n"
-                 "  bibbity spec-bench <model_dir> <ids_file> [n]  (default 128 new tokens)\n");
+                 "  bibbity spec-bench <model_dir> <ids_file> [n]  (default 128 new tokens)\n"
+                 "  bibbity chat-worker <model_dir> [--ctx N] [--sample] [--seed S]\n"
+                 "      (the engine side of tools/chat.py)\n");
     return 2;
 }
 
@@ -481,6 +562,25 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_generate(dir, argv[3], n, with_trace, sp);
+    }
+    if (cmd == "chat-worker") {
+        std::int64_t ctx = 8192;
+        bool sample = false;
+        std::uint64_t seed = 1;
+        for (int i = 3; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--ctx" && i + 1 < argc) {
+                ctx = std::atoll(argv[++i]);
+            } else if (a == "--sample") {
+                sample = true;
+            } else if (a == "--seed" && i + 1 < argc) {
+                seed = std::strtoull(argv[++i], nullptr, 10);
+            } else {
+                return usage();
+            }
+        }
+        if (ctx < 16) return usage();
+        return cmd_chat_worker(dir, ctx, sample, seed);
     }
     if (cmd == "spec-bench" && argc >= 4) {
         return cmd_spec_bench(dir, argv[3], argc >= 5 ? std::atoll(argv[4]) : 128);

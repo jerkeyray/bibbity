@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "loader/config.h"
 #include "loader/npy.h"
 #include "loader/safetensors.h"
+#include "model/chat.h"
 #include "model/forward.h"
 #include "model/prefix_prefill.h"
 #include "model/speculative.h"
@@ -665,6 +667,80 @@ TEST(E2E, SpeculativeEqualsGreedy) {
     }
     EXPECT_GT(accepted, 0) << "no draft was ever accepted: the test didn't exercise anything";
     EXPECT_GT(rollbacks, 0) << "no draft was ever rejected: rollback wasn't exercised";
+}
+
+// Index just past the last "<|im_start|>assistant\n" (248045 74455 198) in ids.
+std::int64_t assistant_header_end(std::span<const std::int32_t> ids) {
+    for (std::int64_t i = static_cast<std::int64_t>(ids.size()) - 3; i >= 0; --i) {
+        const auto u = static_cast<std::size_t>(i);
+        if (ids[u] == 248045 && ids[u + 1] == 74455 && ids[u + 2] == 198) return i + 3;
+    }
+    return 0;
+}
+
+// Greedy reply to `prompt`, computed from scratch with one-token decode steps.
+std::vector<std::int32_t> greedy_from_scratch(const Model& m, std::span<const std::int32_t> prompt,
+                                              std::int64_t max_new) {
+    const auto ctx = static_cast<std::int64_t>(prompt.size()) + max_new;
+    ModelState st = make_state(m.cfg, ctx);
+    Workspace ws = make_workspace(m.cfg, kDefaultChunk, ctx);
+    Tensor logits({m.cfg.vocab});
+    forward(m.w, m.cfg, prompt, st, ws, logits.view());
+    std::vector<std::int32_t> out;
+    while (static_cast<std::int64_t>(out.size()) < max_new) {
+        out.push_back(argmax(logits.view()));
+        if (out.back() == kImEnd || static_cast<std::int64_t>(out.size()) == max_new) break;
+        const std::int32_t one[] = {out.back()};
+        forward(m.w, m.cfg, one, st, ws, logits.view());
+    }
+    return out;
+}
+
+// A chat turn reuses what earlier turns computed, but its reply must be exactly the one you'd
+// get from the whole conversation computed from scratch. Three turns: a first one; a second
+// whose conversation re-renders the first reply (diverging right after the assistant header,
+// as Qwen's template does), which resumes from the snapshot there; and a third that extends
+// exactly what the state holds, which just continues.
+TEST(E2E, ChatTurnEqualsFromScratch) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    constexpr std::int64_t kNew = 24;
+    const std::vector<std::int32_t> p1 = Golden("short_chat").ids("tokens");
+    const std::vector<std::int32_t> question = Golden("code").ids("tokens");
+    ChatSession chat(m->w, m->cfg, 1024, std::nullopt);
+    std::vector<std::int32_t> streamed;
+    auto keep = [&](std::int32_t t) { streamed.push_back(t); };
+
+    // Turn 1.
+    const std::int64_t h1 = assistant_header_end(p1);
+    const TurnStats t1 = chat.turn(p1, h1, kNew, kImEnd, keep);
+    const std::vector<std::int32_t> r1 = streamed;
+    EXPECT_EQ(r1, greedy_from_scratch(*m, p1, kNew));
+    EXPECT_EQ(t1.reused, 0);
+
+    // Turn 2: history up to the first header, the first reply (without its end token, as a
+    // re-render would place it), then a new user turn and header.
+    std::vector<std::int32_t> p2(p1.begin(), p1.begin() + h1);
+    p2.insert(p2.end(), r1.begin(), r1.end() - (r1.back() == kImEnd ? 1 : 0));
+    p2.insert(p2.end(), question.begin(), question.end());
+    streamed.clear();
+    const TurnStats t2 = chat.turn(p2, assistant_header_end(p2), kNew, kImEnd, keep);
+    const std::vector<std::int32_t> r2 = streamed;
+    EXPECT_EQ(r2, greedy_from_scratch(*m, p2, kNew));
+    EXPECT_EQ(t2.reused, h1) << "should resume at the first turn's header";
+
+    // Turn 3: everything the state absorbed (p2 + r2 minus its last token), then more.
+    std::vector<std::int32_t> p3 = p2;
+    p3.insert(p3.end(), r2.begin(), r2.end());
+    p3.insert(p3.end(), question.begin(), question.end());
+    streamed.clear();
+    const TurnStats t3 = chat.turn(p3, assistant_header_end(p3), kNew, kImEnd, keep);
+    EXPECT_EQ(streamed, greedy_from_scratch(*m, p3, kNew));
+    EXPECT_EQ(t3.reused, static_cast<std::int64_t>(p2.size() + r2.size()) - 1)
+        << "should just continue from what the state holds";
 }
 
 TEST(Layers, ShortChat) {
