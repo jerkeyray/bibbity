@@ -20,14 +20,21 @@ Commands: /reset (new conversation), /system <text>, /stats, /quit. Ctrl-C quits
 from __future__ import annotations
 
 import argparse
+import shutil
 import subprocess
-import sys
 from pathlib import Path
 
+try:
+    import readline  # noqa: F401  (arrow keys and history at the prompt)
+except ImportError:
+    pass
+
+from chat_render import BOLD, CYAN, DIM, GREEN, MAGENTA, RESET, Markdown, Wrap, use_color
 from transformers import AutoTokenizer
 
 IM_END = "<|im_end|>"
 ASSISTANT_HEADER = "<|im_start|>assistant\n"
+MARGIN = 2  # columns the reply is indented by
 
 
 def render(tok, messages: list[dict]) -> list[int]:
@@ -74,15 +81,74 @@ class Worker:
             self.proc.wait(timeout=5)
 
 
-def dim(text: str) -> str:
-    return f"\033[2m{text}\033[0m" if sys.stdout.isatty() else text
+class Screen:
+    """Colors, the banner, the prompt and the stats line. Plain text when not a terminal."""
+
+    def __init__(self) -> None:
+        self.color = use_color()
+
+    def s(self, code: str) -> str:
+        return code if self.color else ""
+
+    def dim(self, text: str) -> str:
+        return self.s(DIM) + text + self.s(RESET)
+
+    def banner(self, model: str, mode: str) -> None:
+        width = min(shutil.get_terminal_size((80, 24)).columns, 64)
+        title = f" bibbity · {model} · {mode} "
+        help_ = " /reset  /system <text>  /stats  /quit"
+        if not self.color:
+            print(title.strip())
+            print(help_.strip())
+            return
+        inner = width - 2
+        print(self.s(MAGENTA) + "╭─" + self.s(BOLD) + title + self.s(RESET + MAGENTA)
+              + "─" * max(0, inner - len(title) - 1) + "╮" + self.s(RESET))
+        print(self.s(MAGENTA) + "│" + self.s(RESET) + self.dim(help_.ljust(inner))
+              + self.s(MAGENTA) + "│" + self.s(RESET))
+        print(self.s(MAGENTA) + "╰" + "─" * inner + "╯" + self.s(RESET))
+
+    def ask(self) -> str:
+        if not self.color:
+            return input("you> ")
+        # Printed before input() rather than passed to it: some readline builds don't honor
+        # the markers that tell them a color code takes no space, and drop the color.
+        print("\n" + BOLD + CYAN + "you ❯" + RESET + " ", end="", flush=True)
+        return input()
+
+    def label(self) -> str:
+        if not self.color:
+            return "bibbity> "
+        return "\n" + self.s(BOLD + MAGENTA) + "◆ bibbity" + self.s(RESET) + "\n"
+
+    def wrap(self) -> Wrap:
+        if not self.color:
+            return Wrap(None, 0)
+        return Wrap(min(shutil.get_terminal_size((80, 24)).columns, 100), MARGIN)
+
+    def note(self, text: str) -> None:
+        print(self.dim(text))
+
+    def stats(self, s: dict) -> str:
+        tps = s["tokens"] / (s["decode_ms"] / 1e3) if s["decode_ms"] else 0.0
+        parts = [f"{tps:.0f} tok/s", f"{s['tokens']} tokens", f"reused {s['reused']}",
+                 f"prefilled {s['prefilled']}"]
+        if s["drafted"]:
+            parts.append(f"drafts {s['accepted']}/{s['drafted']}")
+        speed = self.s(GREEN) + parts[0] + self.s(RESET + DIM) if self.color else parts[0]
+        return self.dim(" " * MARGIN + " · ".join([speed] + parts[1:]))
 
 
-def reply(tok, worker: Worker, ids: list[int], hint: int, max_new: int, eos: int) -> tuple[str, dict]:
-    """Send one turn, print the reply as it streams, return its text and the worker's stats."""
+def reply(tok, worker: Worker, screen: Screen, ids: list[int], hint: int, max_new: int,
+          eos: int) -> tuple[str, dict]:
+    """Send one turn, render the reply as it streams, return its text and the worker's stats."""
     worker.send(f"TURN {max_new} {eos} {hint} {len(ids)} " + " ".join(map(str, ids)))
+    md = Markdown(screen.color, screen.wrap())
     generated: list[int] = []
     shown = ""
+    waiting = screen.color
+    if waiting:
+        print(" " * MARGIN + screen.dim("⋯"), end="", flush=True)  # until the first word arrives
     while True:
         line = worker.readline()
         if line.startswith("T "):
@@ -93,10 +159,14 @@ def reply(tok, worker: Worker, ids: list[int], hint: int, max_new: int, eos: int
             text = tok.decode(generated)
             # A multi-byte character split across tokens decodes as U+FFFD until its last
             # token arrives: hold it back instead of printing a broken character.
-            if text.endswith("�"):
+            if text.endswith("\ufffd"):
                 continue
-            print(text[len(shown) :], end="", flush=True)
+            out = md.feed(text[len(shown):])
             shown = text
+            if out and waiting:
+                print("\r\033[K", end="")
+                waiting = False
+            print(out, end="", flush=True)
         elif line.startswith("END "):
             f = line.split()
             stats = {
@@ -105,7 +175,9 @@ def reply(tok, worker: Worker, ids: list[int], hint: int, max_new: int, eos: int
                 "drafted": int(f[7]), "accepted": int(f[8]),
             }
             text = tok.decode(generated)
-            print(text[len(shown) :], flush=True)
+            if waiting:
+                print("\r\033[K", end="")
+            print(md.feed(text[len(shown):]) + md.finish(), flush=True)
             return text, stats
         elif line.startswith("ERR "):
             raise RuntimeError(line[4:])
@@ -125,16 +197,19 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(args.model_dir)
     header = tok.encode(ASSISTANT_HEADER, add_special_tokens=False)
     eos = tok.convert_tokens_to_ids(IM_END)
+    screen = Screen()
     worker = Worker(args.binary, args.model_dir, args.ctx, args.sample, args.seed)
 
     system = args.system
     messages: list[dict] = [{"role": "system", "content": system}] if system else []
     totals = {"turns": 0, "tokens": 0, "decode_ms": 0.0, "prefilled": 0, "reused": 0}
-    print(dim(f"bibbity chat · {'sampling' if args.sample else 'greedy'} · /reset /system /stats /quit"))
+    screen.banner(args.model_dir.name, "sampling" if args.sample else "greedy")
+    if system:
+        screen.note(f"system: {system}")
     try:
         while True:
             try:
-                user = input("you> ").strip()
+                user = screen.ask().strip()
             except EOFError:
                 break
             if not user:
@@ -147,26 +222,23 @@ def main() -> None:
                 messages = [{"role": "system", "content": system}] if system else []
                 worker.send("RESET")
                 worker.readline()
-                print(dim("(new conversation)"))
+                screen.note("new conversation" + (f" · system: {system}" if system else ""))
                 continue
             if user == "/stats":
                 tps = totals["tokens"] / (totals["decode_ms"] / 1e3) if totals["decode_ms"] else 0
-                print(dim(f"{totals['turns']} turns · {totals['tokens']} tokens at {tps:.1f} tok/s · "
-                          f"prefilled {totals['prefilled']} · reused {totals['reused']}"))
+                screen.note(f"{totals['turns']} turns · {totals['tokens']} tokens at {tps:.1f} tok/s"
+                            f" · reused {totals['reused']} · prefilled {totals['prefilled']}")
                 continue
 
             ids = render(tok, messages + [{"role": "user", "content": user}])
             if len(ids) + args.max_new > args.ctx:
-                print(dim(f"(the conversation is {len(ids)} tokens; with a {args.max_new}-token reply it "
-                          f"won't fit in --ctx {args.ctx}. /reset to start over)"))
+                screen.note(f"the conversation is {len(ids)} tokens; with a {args.max_new}-token "
+                            f"reply it won't fit in --ctx {args.ctx}. /reset to start over")
                 continue
-            print("bibbity> ", end="", flush=True)
-            text, s = reply(tok, worker, ids, header_end(ids, header), args.max_new, eos)
+            print(screen.label(), end="", flush=True)
+            text, s = reply(tok, worker, screen, ids, header_end(ids, header), args.max_new, eos)
             messages += [{"role": "user", "content": user}, {"role": "assistant", "content": text}]
-            tps = s["tokens"] / (s["decode_ms"] / 1e3) if s["decode_ms"] else 0
-            spec = f" · {s['accepted']}/{s['drafted']} drafts" if s["drafted"] else ""
-            print(dim(f"{s['tokens']} tokens · {tps:.1f} tok/s · prefilled {s['prefilled']} "
-                      f"· reused {s['reused']}{spec}"))
+            print(screen.stats(s))
             totals["turns"] += 1
             for key in ("tokens", "decode_ms", "prefilled", "reused"):
                 totals[key] += s[key]
