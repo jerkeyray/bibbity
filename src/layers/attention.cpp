@@ -1,9 +1,6 @@
-#include <arm_neon.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
 
 #include "layers/layers.h"
 #include "ops/ops.h"
@@ -12,28 +9,6 @@
 
 namespace bibbity::layers {
 
-namespace {
-
-// q · k over a head (256 floats). Four vector accumulators, 16 independent chains, like the
-// GEMV: a single running sum waits on each add and was most of the attention time. The order
-// depends only on the two vectors, so a query gets the same score whether it's decoded alone
-// or inside a chunk.
-float dot(const float* a, const float* b, std::int64_t n) {
-    float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
-    std::int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
-        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
-        s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
-        s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
-    }
-    float s = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
-    for (; i < n; ++i) s += a[i] * b[i];
-    return s;
-}
-
-}  // namespace
-
 void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTensorView x,
                        std::span<const std::int64_t> positions, KVCache& cache, TensorView out,
                        Arena& arena) {
@@ -41,7 +16,6 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
     const std::int64_t H = c.n_heads;      // 8 query heads
     const std::int64_t KV = c.n_kv_heads;  // 2 key/value heads
     const std::int64_t D = c.head_dim;     // 256
-    const std::int64_t group = H / KV;     // 4 query heads share each KV head
     const std::int64_t P = cache.len;      // positions already cached
     BIBBITY_CHECK(static_cast<std::int64_t>(positions.size()) == T,
                   "attention: one position per token");
@@ -94,40 +68,13 @@ void attention_forward(const AttentionWeights& w, const ModelConfig& c, ConstTen
     }
     cache.len = P + T;
 
-    // 4. Causal attention, one query head at a time, so only one [T, P+T] score matrix is
-    //    alive. New token t (absolute position P+t) sees cached positions 0..P+t.
-    const std::int64_t S = P + T;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-    const TensorView scores = arena.alloc({T, S});
+    // 4. Causal attention: token t (absolute position P+t) sees cached positions 0..P+t.
+    //    Blocked online softmax, each key/value row read once per KV-head group (attend.cpp).
     const TensorView o = arena.alloc({T, H * D});
-    std::fill_n(o.data(), o.numel(), 0.0f);
     {
-        // Every cached k and v is read once per query head: 2 * S * KV * D floats, x group.
-        BIBBITY_TRACE("attn.attend", 2 * S * H * D * 4);
-        for (std::int64_t h = 0; h < H; ++h) {
-            const std::int64_t kvh = h / group;
-            for (std::int64_t t = 0; t < T; ++t) {
-                const float* qt = q.data() + (t * H + h) * D;
-                float* row = scores.data() + t * S;
-                for (std::int64_t s = 0; s < S; ++s) {
-                    // exp(-inf) = 0 in the softmax: masked positions get exactly zero weight,
-                    // and the diagonal keeps every row finite.
-                    row[s] = s <= P + t ? dot(qt, cache.key(s, kvh), D) * scale : kNegInf;
-                }
-            }
-            ops::softmax(scores, scores);
-            for (std::int64_t t = 0; t < T; ++t) {
-                const float* p = scores.data() + t * S;
-                float* ot = o.data() + t * H * D + h * D;
-                for (std::int64_t s = 0; s <= P + t; ++s) {
-                    const float* vs = cache.value(s, kvh);
-                    for (std::int64_t d = 0; d < D; ++d) {
-                        ot[d] += p[s] * vs[d];
-                    }
-                }
-            }
-        }
+        // Each new token reads every cached k and v row once per KV head.
+        BIBBITY_TRACE("attn.attend", 2 * T * (P + T) * KV * D * 4);
+        attend(q, cache, P, o, arena);
     }
 
     // 5. Output gate, then o_proj.

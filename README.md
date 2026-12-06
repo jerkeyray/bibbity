@@ -1,7 +1,7 @@
 <h1 align="center">bibbity</h1>
 
 <p align="center">
-  <i>a hand-built LLM inference engine for the Apple Silicon CPU</i>
+  <i>an LLM inference engine for the Apple Silicon CPU</i>
 </p>
 
 ---
@@ -10,8 +10,8 @@ bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML f
 
 | | |
 | --- | --- |
-| decode | ~60 tok/s at short context, ~45 at 2K, ~23 at 8K (bf16 weights, 10 threads) |
-| prefill | ~250 tok/s on a 634-token prompt |
+| decode | ~60 tok/s at short context, ~58 at 2K, ~52 at 8K, ~45 at 16K (bf16 weights, 10 threads) |
+| prefill | ~450 tok/s on a 634-token prompt, ~410 on a 3,932-token one |
 | correctness | greedy output identical to Hugging Face fp32 on every test prompt, up to 4K tokens |
 
 ## What's in it

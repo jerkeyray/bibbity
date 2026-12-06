@@ -15,7 +15,9 @@ std::int64_t layer_arena_floats(const ModelConfig& c, std::int64_t T, std::int64
     const std::int64_t ffn = 2 * T * c.intermediate;
     const std::int64_t HD = c.n_heads * c.head_dim;
     const std::int64_t KVD = c.n_kv_heads * c.head_dim;
-    const std::int64_t attn = T * (2 * HD + 2 * KVD + 3 * HD) + T * context;
+    const std::int64_t attn =
+        T * (2 * HD + 2 * KVD + 3 * HD) +
+        attend_arena_floats(T, context, c.n_kv_heads, c.n_heads, c.head_dim);
     const std::int64_t C = c.lin_qkv_dim();
     const std::int64_t HV = c.lin_v_heads * c.lin_v_dim;
     const std::int64_t HK = c.lin_k_heads * c.lin_k_dim;
