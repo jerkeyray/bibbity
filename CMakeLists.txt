@@ -94,6 +94,8 @@ target_link_libraries(bibbity PRIVATE bibbity_core)
 if(BIBBITY_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
+  # Repository checks the compiler can't do (C++ line length, commit subjects, golden dumps).
+  add_test(NAME lint COMMAND ${PROJECT_SOURCE_DIR}/scripts/lint.sh)
   file(GLOB_RECURSE BIBBITY_TEST_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/*_test.cpp)
   list(FILTER BIBBITY_TEST_SOURCES EXCLUDE REGEX ".*/tests/allocation/.*")
   add_executable(bibbity_tests ${BIBBITY_TEST_SOURCES})

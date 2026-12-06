@@ -25,12 +25,13 @@ struct Weights {
     std::vector<std::uint16_t> bf16;
     Tensor f32;
 
-    Weights(std::int64_t n, std::int64_t k, Rng& rng) : bf16(static_cast<std::size_t>(n * k)), f32({n, k}) {
+    Weights(std::int64_t n, std::int64_t k, Rng& rng)
+        : bf16(static_cast<std::size_t>(n * k)), f32({n, k}) {
         for (std::int64_t i = 0; i < n * k; ++i) {
             const auto r = rng.next();
             // sign | exponent 120..127 (values ~2^-7 .. 1) | 7 random mantissa bits
-            const auto h = static_cast<std::uint16_t>(((r & 1) << 15) | ((120 + (r >> 1) % 8) << 7) |
-                                                      ((r >> 8) & 0x7F));
+            const auto h = static_cast<std::uint16_t>(
+                ((r & 1) << 15) | ((120 + (r >> 1) % 8) << 7) | ((r >> 8) & 0x7F));
             bf16[static_cast<std::size_t>(i)] = h;
             f32.data()[i] = bf16_to_float(h);
         }

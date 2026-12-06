@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Checks each commit message against the repository rules in scripts/lint.sh.
+# Enable once per clone: git config core.hooksPath scripts/hooks
+exec "$(git rev-parse --show-toplevel)/scripts/lint.sh" --commit-msg "$1"

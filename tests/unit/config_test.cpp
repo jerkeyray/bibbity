@@ -19,7 +19,8 @@ constexpr const char* kConfig = R"({
     "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 256,
     "linear_num_key_heads": 16, "linear_num_value_heads": 16,
     "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-    "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25}
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000000,
+                        "partial_rotary_factor": 0.25}
   }
 })";
 

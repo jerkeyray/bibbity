@@ -111,7 +111,8 @@ TEST(Json, NestingLimitStopsStackOverflow) {
 // A safetensors header entry, the shape the loader reads.
 TEST(Json, SafetensorsHeaderEntry) {
     const Value v = ok(R"({"__metadata__":{"format":"pt"},
-        "model.language_model.norm.weight":{"dtype":"BF16","shape":[1024],"data_offsets":[1504789184,1504791232]}})");
+        "model.language_model.norm.weight":{"dtype":"BF16","shape":[1024],
+            "data_offsets":[1504789184,1504791232]}})");
     const Value* t = v.find("model.language_model.norm.weight");
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->find("dtype")->as_string(), "BF16");

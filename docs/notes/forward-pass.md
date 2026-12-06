@@ -5,7 +5,7 @@
 - **DeltaNet's state is the whole history.** S is a 128×128 matrix per head, fixed size. Each token decays it, reads what it recalls for k, writes the correction toward v (k ⊗ delta), and reads with q.
 - **The conv needs state too:** output t reads inputs t-3..t, so a new call needs the previous call's last 3 inputs. Prefill and single-token decode are then the same function.
 - **Prefill + decode = recompute, bit for bit.** Masked attention scores are exact zeros after exp(-inf), and every op keeps the same order, so the tests can demand exact equality, not a tolerance.
-- **A KV cache already at M4:** recomputing the whole prompt for every new token would take over an hour on 634 tokens with naive kernels. A simple contiguous cache now; M5 makes it paged.
+- **A KV cache from the first full forward pass:** recomputing the whole prompt for every new token would take over an hour on 634 tokens with naive kernels. It started as one contiguous buffer and became paged later.
 - **Logits only for the last token:** generation never needs the others, and the tied output layer is a 248,320-row matvec.
 - **A bf16 DeltaNet state drifts with position.** Logit drift is 0.05 at 24 tokens, 0.36 at 634 and 0.82 at 3932; final_norm error grows 0.6 → 7.0 across the 4K prompt. The state carries every rounding forward. Keep it fp32.
 - **4K-token prompt:** golden dumps for every layer would be 2 GB, so it saves layers 0, 3, 12 and 23 (339 MB). HF and our NumPy reference both answer its recall question correctly.

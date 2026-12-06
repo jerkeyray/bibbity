@@ -4,11 +4,14 @@
 # local setup can't pass silently. Plain `cmake --workflow` skips them instead, so a clean
 # clone without the model still builds and tests green.
 #
-#   scripts/check_all.sh            # debug + tsan (short golden), release (all golden), leaks
+#   scripts/check_all.sh            # lint, debug + tsan (short golden), release (all golden), leaks
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export BIBBITY_REQUIRE_GOLDEN=1
+
+echo "== lint"
+scripts/lint.sh
 
 echo "== debug (ASan + UBSan)"
 cmake --workflow --preset debug

@@ -63,8 +63,9 @@ TEST(ThreadPool, WakesAfterIdle) {
 }
 
 // The work is actually spread: with tasks that block until several have started, run() can
-// only finish quickly if more than one thread is running them. Checked right after construction (workers still starting up), while spinning, and after
-// an idle gap long enough for them to be asleep.
+// only finish quickly if more than one thread is running them. Checked right after construction
+// (workers still starting up), while spinning, and after an idle gap long enough for them to be
+// asleep.
 void expect_parallel(ThreadPool& pool) {
     std::atomic<int> started{0};
     auto task = [&](int) {

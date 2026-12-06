@@ -87,7 +87,8 @@ std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap) const {
     for (std::int64_t k = 1; k <= cap; ++k) {
         pk *= p_;
         expected += pk;
-        const double cost = d + s * static_cast<double>(k) + snapshot_ms_ + rollback_ms_ * (1.0 - pk);
+        const double cost =
+            d + s * static_cast<double>(k) + snapshot_ms_ + rollback_ms_ * (1.0 - pk);
         if (expected / cost > best) {
             best = expected / cost;
             best_k = k;

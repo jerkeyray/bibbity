@@ -60,7 +60,8 @@ class Loader {
 
 }  // namespace
 
-Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c, WeightFormat format) {
+Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c,
+                                  WeightFormat format) {
     Loader L(st, format);
     ModelWeights w;
     L.get(w.embed, "embed_tokens.weight", c.vocab, c.hidden);
