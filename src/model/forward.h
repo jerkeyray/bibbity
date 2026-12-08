@@ -51,13 +51,20 @@ using Observer = std::function<void(std::string_view name, ConstTensorView value
 void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
              ModelState& state, Workspace& ws, TensorView logits, const Observer& observe = {});
 
+// forward() that also writes every token's final-norm hidden state to hidden [T, hidden]
+// (caller-owned): the input of the MTP block, which needs one row per position.
+void forward_hidden(const ModelWeights& w, const ModelConfig& c,
+                    std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
+                    TensorView logits, TensorView hidden);
+
 // Speculative decoding's verification: run a short chunk (1 to ops::kSmallBatchMax tokens)
 // and write logits for every position, logits [T, vocab]. Every weight multiply uses the
 // small-batch GEMV, so row t is bit-identical to the logits a one-token forward() of ids[t]
 // would give after ids[0..t). The arena must have room for T rows of hidden on top of a chunk.
+// hidden, if non-empty ([>= T, hidden]), gets the T final-norm rows, as forward_hidden.
 void forward_verify(const ModelWeights& w, const ModelConfig& c,
                     std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
-                    TensorView logits);
+                    TensorView logits, TensorView hidden = TensorView());
 
 // Index of the largest logit (first one on ties).
 std::int32_t argmax(ConstTensorView logits);

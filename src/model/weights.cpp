@@ -16,11 +16,14 @@ class Loader {
   public:
     Loader(const Safetensors& st, WeightFormat format) : st_(st), format_(format) {}
 
+    // Names below are relative to this prefix.
+    void set_prefix(std::string prefix) { prefix_ = std::move(prefix); }
+
     // A 2D matrix. bf16 in the checkpoint + BF16 format: borrow the mapped bytes. Otherwise
     // widen to an owned fp32 Tensor.
     void get(Weight& dst, const std::string& name, std::int64_t rows, std::int64_t cols) {
         if (!error_.empty()) return;
-        const TensorInfo* info = st_.find(kPrefix + name);
+        const TensorInfo* info = st_.find(prefix_ + name);
         const bool borrow = format_ == WeightFormat::BF16 && info != nullptr &&
                             info->dtype == DType::BF16 && info->shape.size() == 2 &&
                             info->shape[0] == rows && info->shape[1] == cols &&
@@ -42,7 +45,7 @@ class Loader {
         }
         const std::vector<std::int64_t> s(shape);
         const std::vector<std::int64_t> a(as_shape);
-        Result<Tensor> t = st_.load_fp32(kPrefix + name, s, a);
+        Result<Tensor> t = st_.load_fp32(prefix_ + name, s, a);
         if (!t) {
             error_ = t.error();
             return;
@@ -55,8 +58,40 @@ class Loader {
   private:
     const Safetensors& st_;
     WeightFormat format_;
+    std::string prefix_ = kPrefix;
     std::string error_;
 };
+
+void load_mlp(Loader& L, MlpWeights& m, const std::string& p, const ModelConfig& c) {
+    L.get(m.gate, p + "gate_proj.weight", c.intermediate, c.hidden);
+    L.get(m.up, p + "up_proj.weight", c.intermediate, c.hidden);
+    L.get(m.down, p + "down_proj.weight", c.hidden, c.intermediate);
+}
+
+void load_attention(Loader& L, AttentionWeights& at, const std::string& a,
+                    const ModelConfig& c) {
+    L.get(at.q_proj, a + "q_proj.weight", c.q_proj_rows(), c.hidden);
+    L.get(at.k_proj, a + "k_proj.weight", c.kv_dim(), c.hidden);
+    L.get(at.v_proj, a + "v_proj.weight", c.kv_dim(), c.hidden);
+    L.get(at.o_proj, a + "o_proj.weight", c.hidden, c.attn_out_dim());
+    L.get(at.q_norm, a + "q_norm.weight", {c.head_dim});
+    L.get(at.k_norm, a + "k_norm.weight", {c.head_dim});
+}
+
+// The MTP block's names have no "model.language_model." prefix: mtp.fc.weight, mtp.layers.0....
+void load_mtp(Loader& L, MtpWeights& m, const ModelConfig& c) {
+    L.set_prefix("mtp.");
+    L.get(m.norm_embed, "pre_fc_norm_embedding.weight", {c.hidden});
+    L.get(m.norm_hidden, "pre_fc_norm_hidden.weight", {c.hidden});
+    L.get(m.fc, "fc.weight", c.hidden, 2 * c.hidden);
+    m.layer.type = LayerType::Attention;
+    L.get(m.layer.input_norm, "layers.0.input_layernorm.weight", {c.hidden});
+    L.get(m.layer.post_norm, "layers.0.post_attention_layernorm.weight", {c.hidden});
+    load_mlp(L, m.layer.mlp, "layers.0.mlp.", c);
+    load_attention(L, m.layer.attn, "layers.0.self_attn.", c);
+    L.get(m.final_norm, "norm.weight", {c.hidden});
+    L.set_prefix(kPrefix);
+}
 
 }  // namespace
 
@@ -74,19 +109,10 @@ Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c,
         const std::string p = "layers." + std::to_string(i) + ".";
         L.get(lw.input_norm, p + "input_layernorm.weight", {c.hidden});
         L.get(lw.post_norm, p + "post_attention_layernorm.weight", {c.hidden});
-        L.get(lw.mlp.gate, p + "mlp.gate_proj.weight", c.intermediate, c.hidden);
-        L.get(lw.mlp.up, p + "mlp.up_proj.weight", c.intermediate, c.hidden);
-        L.get(lw.mlp.down, p + "mlp.down_proj.weight", c.hidden, c.intermediate);
+        load_mlp(L, lw.mlp, p + "mlp.", c);
 
         if (lw.type == LayerType::Attention) {
-            const std::string a = p + "self_attn.";
-            AttentionWeights& at = lw.attn;
-            L.get(at.q_proj, a + "q_proj.weight", c.q_proj_rows(), c.hidden);
-            L.get(at.k_proj, a + "k_proj.weight", c.kv_dim(), c.hidden);
-            L.get(at.v_proj, a + "v_proj.weight", c.kv_dim(), c.hidden);
-            L.get(at.o_proj, a + "o_proj.weight", c.hidden, c.attn_out_dim());
-            L.get(at.q_norm, a + "q_norm.weight", {c.head_dim});
-            L.get(at.k_norm, a + "k_norm.weight", {c.head_dim});
+            load_attention(L, lw.attn, p + "self_attn.", c);
         } else {
             const std::string d = p + "linear_attn.";
             DeltaNetWeights& dn = lw.delta;
@@ -102,6 +128,9 @@ Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c,
             L.get(dn.norm, d + "norm.weight", {c.lin_v_dim});
             L.get(dn.out_proj, d + "out_proj.weight", c.hidden, c.lin_v_total());
         }
+    }
+    if (st.find("mtp.fc.weight") != nullptr) {
+        load_mtp(L, w.mtp.emplace(), c);
     }
     if (!L.error().empty()) {
         return Error{L.error()};

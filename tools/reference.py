@@ -332,11 +332,47 @@ def forward(weights: Weights, cfg: Config, ids: np.ndarray, p: Precision, keep: 
         f = mlp(x, W, pre + "mlp.", p)
         save(f"{tag}.mlp", f)
         h = h.astype(acc) + f.astype(acc)
+    save("final_in", h)  # the hidden before the final norm (one of the MTP block's candidates)
     hn = rmsnorm_1p(h, W("norm.weight"), cfg.eps, p)
     save("final_norm", hn)
     logits = linear(hn[-1:], table, p)[0]  # tied: the output layer is the embedding table
     save("logits", logits[None])
     return logits, saved
+
+
+# ---------------------------------------------------------------------------
+# MTP block: the checkpoint's multi-token-prediction head, used as a draft model
+# ---------------------------------------------------------------------------
+
+def mtp_input(weights: Weights, cfg: Config, hidden, next_ids, p: Precision,
+              table=None, hidden_first: bool = False):
+    """The MTP layer's input for each row: fc(concat(norm(embed(next token)), norm(hidden))).
+
+    Row i pairs the main model's hidden state at position i with the token at i + 1; the
+    block then predicts the token at i + 2. Embedding first is the trained order;
+    hidden_first exists only to show what a wrong order does."""
+    M = lambda name: weights.get("mtp." + name)
+    if table is None:
+        table = weights.get("model.language_model.embed_tokens.weight")
+    e = rmsnorm_1p(table[next_ids], M("pre_fc_norm_embedding.weight"), cfg.eps, p)
+    h = rmsnorm_1p(hidden, M("pre_fc_norm_hidden.weight"), cfg.eps, p)
+    x = np.concatenate([h, e] if hidden_first else [e, h], axis=-1)
+    return linear(x, M("fc.weight"), p)
+
+
+def mtp_layer(weights: Weights, cfg: Config, x, positions, p: Precision):
+    """The MTP decoder layer (gated attention + MLP, residuals as in the main layers) and its
+    final norm, over rows that attend causally to each other. Returns the normed output:
+    both the lm_head input and the hidden that a second draft step chains from."""
+    W = lambda name, dtype=np.float32: weights.get("mtp." + name, dtype)
+    acc = p["matmul"]
+    pre = "layers.0."
+    a = rmsnorm_1p(x, W(pre + "input_layernorm.weight"), cfg.eps, p)
+    h = x.astype(acc) + attention(a, W, pre + "self_attn.", cfg, positions, p).astype(acc)
+    f = mlp(rmsnorm_1p(h, W(pre + "post_attention_layernorm.weight"), cfg.eps, p), W,
+            pre + "mlp.", p)
+    h = h + f.astype(acc)
+    return rmsnorm_1p(h, W("norm.weight"), cfg.eps, p)
 
 
 def greedy(weights, cfg, ids, n, p: Precision) -> list[int]:

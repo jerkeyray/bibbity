@@ -34,6 +34,7 @@
 #include "loader/safetensors.h"
 #include "model/chat.h"
 #include "model/forward.h"
+#include "model/mtp.h"
 #include "model/prefix_prefill.h"
 #include "model/speculative.h"
 #include "model/weights.h"
@@ -741,6 +742,106 @@ TEST(E2E, ChatTurnEqualsFromScratch) {
     EXPECT_EQ(streamed, greedy_from_scratch(*m, p3, kNew));
     EXPECT_EQ(t3.reused, static_cast<std::int64_t>(p2.size() + r2.size()) - 1)
         << "should just continue from what the state holds";
+}
+
+// ---------------------------------------------------------------------------
+// MTP block. Transformers doesn't run it, so its golden output comes from the NumPy reference
+// fed HF's own final_norm rows (tools/golden_dump.py).
+// ---------------------------------------------------------------------------
+
+void mtp_test(const std::string& name) {
+    BIBBITY_GOLDEN_SETUP(name, m);
+    BIBBITY_SKIP_UNLESS_EXISTS(test::golden_dir() + "/" + name + "/mtp.npy");
+    const ModelConfig& c = m->cfg;
+    ASSERT_TRUE(m->w.mtp.has_value()) << "the checkpoint should have an MTP block";
+    Golden G(name);
+    const std::vector<std::int32_t> ids = G.ids("tokens");
+    const auto N = static_cast<std::int64_t>(ids.size()) - 1;  // row i: final_norm[i], ids[i+1]
+    const Tensor final_norm = G.load("final_norm");
+    const ConstTensorView hidden = final_norm.view().slice(0, N);
+    const std::span<const std::int32_t> next(ids.data() + 1, static_cast<std::size_t>(N));
+
+    // Every row in one call, against the reference.
+    KVCache cache = make_kv_cache(c, N);
+    Workspace ws = make_workspace(c, kDefaultChunk, N);
+    Tensor out({N, c.hidden});
+    mtp_forward(m->w, c, hidden, next, cache, ws, out.view());
+    EXPECT_EQ(cache.len, N);
+    ASSERT_TRUE(G.check("mtp", out.view(), G.load("mtp")));
+
+    // As decoding will feed it: the first half as a batch (the prompt), then one row at a
+    // time. The GEMM and the GEMV sum in different orders: equal within tolerance, not bits.
+    KVCache cache2 = make_kv_cache(c, N);
+    Tensor out2({N, c.hidden});
+    const std::int64_t half = N / 2;
+    const auto sub = [&](std::int64_t a, std::int64_t b) {
+        return next.subspan(static_cast<std::size_t>(a), static_cast<std::size_t>(b - a));
+    };
+    mtp_forward(m->w, c, hidden.slice(0, half), sub(0, half), cache2, ws,
+                out2.view().slice(0, half));
+    for (std::int64_t i = half; i < N; ++i) {
+        mtp_forward(m->w, c, hidden.slice(i, i + 1), sub(i, i + 1), cache2, ws,
+                    out2.view().slice(i, i + 1));
+    }
+    const Stat s = compare(out2.view(), out);
+    EXPECT_LE(s.rel, kTol) << "row by row differs from one batch";
+    std::printf("[golden mtp] %s: %lld rows within %.0e of the reference (rel %.2e); row by "
+                "row vs batch rel %.2e\n",
+                name.c_str(), static_cast<long long>(N), kTol, G.worst(), s.rel);
+}
+
+TEST(Layers, MtpShortChat) {
+    mtp_test("short_chat");
+}
+
+TEST(Layers, MtpLongContext) {
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "set BIBBITY_GOLDEN_ALL=1 (scripts/check_all.sh does)";
+    mtp_test("long_context");
+}
+
+// The block as a draft, end to end: over a real greedy reply (engine hidden states, engine
+// MTP, the tied output layer), how often its guess for position i + 2 is the main model's
+// greedy token there. ~72% on chat replies in tools/mtp_study.py; a wiring mistake (hidden
+// before the final norm, inputs swapped) drops it to 64% or ~0%.
+TEST(E2E, MtpGuessesMatchGreedy) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("code"), m);
+    const ModelConfig& c = m->cfg;
+    Golden G("code");
+    std::vector<std::int32_t> seq = G.ids("tokens");
+    const auto L = static_cast<std::int64_t>(seq.size());
+    const std::vector<std::int32_t> reply = generate_greedy(m->w, c, seq, 96, kImEnd);
+    seq.insert(seq.end(), reply.begin(), reply.end());
+    const auto T = static_cast<std::int64_t>(seq.size());
+
+    ModelState st = make_state(c, T);
+    Workspace ws = make_workspace(c, kDefaultChunk, T);
+    Tensor logits({c.vocab});
+    Tensor hidden({T, c.hidden});
+    forward_hidden(m->w, c, seq, st, ws, logits.view(), hidden.view());
+
+    const std::int64_t N = T - 1;
+    KVCache cache = make_kv_cache(c, N);
+    Tensor out({N, c.hidden});
+    mtp_forward(m->w, c, hidden.view().slice(0, N),
+                std::span<const std::int32_t>(seq.data() + 1, static_cast<std::size_t>(N)), cache,
+                ws, out.view());
+    int hits = 0;
+    int total = 0;
+    Tensor row({1, c.vocab});
+    for (std::int64_t i = L - 2; i + 2 < T; ++i) {  // targets inside the reply
+        ops::linear(out.view().slice(i, i + 1), m->w.embed, row.view());
+        hits += argmax(row.view()) == seq[static_cast<std::size_t>(i + 2)] ? 1 : 0;
+        ++total;
+    }
+    const double rate = static_cast<double>(hits) / total;
+    std::printf("[mtp] code reply: %d of %d guesses equal the greedy token (%.1f%%)\n", hits,
+                total, 100 * rate);
+    EXPECT_GE(rate, 0.5) << "the MTP block should guess most greedy tokens";
 }
 
 TEST(Layers, ShortChat) {

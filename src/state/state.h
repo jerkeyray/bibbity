@@ -66,6 +66,10 @@ struct ModelState {
     std::int64_t pos = 0;              // tokens processed so far = next token's position
 };
 
+// An empty paged KV cache for one attention layer, holding `max_context` positions (rounded
+// up to whole blocks).
+KVCache make_kv_cache(const ModelConfig& c, std::int64_t max_context);
+
 // A fresh state: zero conv and recurrent state, empty KV caches holding `max_context`
 // positions (rounded up to whole blocks).
 ModelState make_state(const ModelConfig& c, std::int64_t max_context);

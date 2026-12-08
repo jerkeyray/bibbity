@@ -12,9 +12,13 @@ For each prompt in tools/prompts/*.txt, writes golden/<prompt>/:
     final_norm.npy                f32   [T, H]        final RMSNorm output
     logits.npy                    f32   [1, V]        logits at the last position ([T, V] with --all-logits; ~1 MB per token)
     greedy.npy                    int32 [N]           N greedy tokens generated after the prompt (--greedy N)
+    mtp.npy                       f32   [T-1, H]      MTP block output, row i from final_norm[i] and token i + 1
+                                                      (prompts up to 2048 tokens; see below)
     manifest.json                 shapes, dtypes, sha256 of every file, versions, layer types
 
 The `*.in` / `*_in` files let each layer be tested in isolation with reference inputs.
+Transformers doesn't run the MTP block (it skips its weights at load), so mtp.npy comes from
+the NumPy reference (tools/reference.py), fed HF's own final_norm rows.
 Everything is deterministic: rerunning produces byte-identical files (check with --verify).
 
     uv run --project tools python tools/golden_dump.py models/Qwen3.5-0.8B
@@ -34,9 +38,9 @@ from pathlib import Path
 import numpy as np
 import torch
 import transformers
-from transformers import AutoModelForImageTextToText, AutoTokenizer
-
+from reference import Config, Precision, Weights, mtp_input, mtp_layer
 from tokenize_prompt import encode
+from transformers import AutoModelForImageTextToText, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
 PROMPTS = ROOT / "tools" / "prompts"
@@ -71,7 +75,16 @@ def text_model(model):
     return lm
 
 
-def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_logits: bool) -> dict:
+def mtp_rows(ref: tuple[Weights, Config], final_norm: np.ndarray, ids: list[int]) -> np.ndarray:
+    """The MTP block teacher-forced over the prompt: row i from final_norm[i] and ids[i + 1]."""
+    weights, cfg = ref
+    p = Precision()
+    x = mtp_input(weights, cfg, final_norm[:-1], np.asarray(ids[1:]), p)
+    return mtp_layer(weights, cfg, x, np.arange(len(ids) - 1), p).astype(np.float32)
+
+
+def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_logits: bool,
+                ref: tuple[Weights, Config]) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     lm = text_model(model)
     layer_types = list(lm.config.layer_types)
@@ -109,6 +122,8 @@ def dump_prompt(model, tok, name: str, text: str, out: Path, greedy: int, all_lo
             h.remove()
 
     saved["tokens"] = np.asarray(ids, dtype=np.int32)
+    if len(ids) <= LONG_PROMPT_TOKENS:  # the NumPy attention is [heads, T, T]
+        saved["mtp"] = mtp_rows(ref, saved["final_norm"], ids)
     saved["logits"] = logits if all_logits else logits[-1:]
 
     if greedy > 0:
@@ -162,13 +177,14 @@ def main() -> None:
         raise SystemExit("no prompts selected")
 
     model, tok = load(args.model_dir)
+    ref = (Weights(args.model_dir), Config.load(args.model_dir))
 
     if args.verify:
         ok = True
         with tempfile.TemporaryDirectory() as tmp:
             for f in files:
                 new = dump_prompt(model, tok, f.stem, f.read_text(), Path(tmp) / f.stem,
-                                  args.greedy, args.all_logits)
+                                  args.greedy, args.all_logits, ref)
                 old_path = args.out / f.stem / "manifest.json"
                 if not old_path.exists():
                     print(f"  {f.stem}: no existing dump to compare"); ok = False; continue
@@ -182,7 +198,8 @@ def main() -> None:
         raise SystemExit(0 if ok else 1)
 
     for f in files:
-        dump_prompt(model, tok, f.stem, f.read_text(), args.out / f.stem, args.greedy, args.all_logits)
+        dump_prompt(model, tok, f.stem, f.read_text(), args.out / f.stem, args.greedy,
+                    args.all_logits, ref)
 
 
 if __name__ == "__main__":

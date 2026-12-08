@@ -7,10 +7,11 @@
 // are always fp32 Tensors. A bf16 ModelWeights must not outlive its Safetensors.
 //
 // Shapes are checked against the config: a wrong or missing tensor is a load error naming
-// it. Vision and MTP weights are never touched.
+// it. Vision weights are never touched; the MTP block loads when the checkpoint has one.
 //
 // Linear weights keep nn.Linear's [out, in] layout, the order ops::matvec/matmul expect.
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,10 +59,23 @@ struct LayerWeights {
     DeltaNetWeights delta;  // empty unless type == DeltaNet
 };
 
+// The multi-token-prediction (MTP) block: one extra gated-attention layer, trained with the
+// model to predict the token after next from the final-norm hidden state at a position and
+// the embedding of the token that follows it. Used as a draft model. It shares the embedding,
+// and so the output layer, with the main model.
+struct MtpWeights {
+    Tensor norm_embed;   // [hidden], (1 + w), on the next token's embedding
+    Tensor norm_hidden;  // [hidden], (1 + w), on the main model's hidden state
+    Weight fc;           // [hidden, 2 * hidden]: its input is [normed embedding | normed hidden]
+    LayerWeights layer;  // type Attention
+    Tensor final_norm;   // [hidden], (1 + w)
+};
+
 struct ModelWeights {
     Weight embed;       // [vocab, hidden], also the output layer (tied)
     Tensor final_norm;  // [hidden], (1 + w)
     std::vector<LayerWeights> layers;
+    std::optional<MtpWeights> mtp;  // when the checkpoint has an MTP block
 };
 
 // Load every text-model weight from an opened checkpoint.

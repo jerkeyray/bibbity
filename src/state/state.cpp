@@ -5,9 +5,20 @@
 
 namespace bibbity {
 
+KVCache make_kv_cache(const ModelConfig& c, std::int64_t max_context) {
+    BIBBITY_CHECK(max_context > 0, "make_kv_cache: max_context must be > 0");
+    const std::int64_t n_blocks = (max_context + kKvBlock - 1) / kKvBlock;
+    KVCache kv;
+    // Not zeroed: only positions < len are ever read.
+    kv.k = Tensor({n_blocks, c.n_kv_heads, kKvBlock, c.head_dim});
+    kv.v = Tensor({n_blocks, c.n_kv_heads, kKvBlock, c.head_dim});
+    kv.table.resize(static_cast<std::size_t>(n_blocks));
+    std::iota(kv.table.begin(), kv.table.end(), 0);  // identity: no sharing yet
+    return kv;
+}
+
 ModelState make_state(const ModelConfig& c, std::int64_t max_context) {
     BIBBITY_CHECK(max_context > 0, "make_state: max_context must be > 0");
-    const std::int64_t n_blocks = (max_context + kKvBlock - 1) / kKvBlock;
     ModelState st;
     st.delta.resize(static_cast<std::size_t>(c.n_layers()));
     st.kv.resize(static_cast<std::size_t>(c.n_layers()));
@@ -17,12 +28,7 @@ ModelState make_state(const ModelConfig& c, std::int64_t max_context) {
             st.delta[l].conv = Tensor::zeros({c.conv_kernel - 1, c.lin_qkv_dim()});
             st.delta[l].s = Tensor::zeros({c.lin_v_heads, c.lin_k_dim, c.lin_v_dim});
         } else {
-            KVCache& kv = st.kv[l];
-            // Not zeroed: only positions < len are ever read.
-            kv.k = Tensor({n_blocks, c.n_kv_heads, kKvBlock, c.head_dim});
-            kv.v = Tensor({n_blocks, c.n_kv_heads, kKvBlock, c.head_dim});
-            kv.table.resize(static_cast<std::size_t>(n_blocks));
-            std::iota(kv.table.begin(), kv.table.end(), 0);  // identity: no sharing yet
+            st.kv[l] = make_kv_cache(c, max_context);
         }
     }
     return st;
