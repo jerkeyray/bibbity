@@ -612,20 +612,27 @@ TEST(E2E, SpeculativeEqualsGreedy) {
             Rollback rb;
             std::int64_t k;
             DraftLength len;
+            Drafter drafter;
         };
-        const Config configs[] = {{Rollback::Recompute, 4, DraftLength::Fixed},
-                                  {Rollback::Recompute, 7, DraftLength::Fixed},
-                                  {Rollback::Replay, 4, DraftLength::Fixed},
-                                  {Rollback::Replay, 7, DraftLength::Fixed},
-                                  {Rollback::Replay, 7, DraftLength::Adaptive}};
+        constexpr Drafter kLookup = Drafter::PromptLookup;
+        const Config configs[] = {{Rollback::Recompute, 4, DraftLength::Fixed, kLookup},
+                                  {Rollback::Recompute, 7, DraftLength::Fixed, kLookup},
+                                  {Rollback::Replay, 4, DraftLength::Fixed, kLookup},
+                                  {Rollback::Replay, 7, DraftLength::Fixed, kLookup},
+                                  {Rollback::Replay, 7, DraftLength::Adaptive, kLookup},
+                                  {Rollback::Recompute, 3, DraftLength::Fixed, Drafter::Mtp},
+                                  {Rollback::Replay, 3, DraftLength::Fixed, Drafter::Mtp},
+                                  {Rollback::Replay, 7, DraftLength::Adaptive, Drafter::Both}};
         for (const Config& cfg : configs) {
+            if (cfg.drafter != kLookup && !m->w.mtp) continue;
             {
                 const Rollback rb = cfg.rb;
                 const std::int64_t k = cfg.k;
                 SCOPED_TRACE(::testing::Message()
-                             << prompt_name << ", " << rollback_name(rb) << ", k " << k
+                             << prompt_name << ", " << drafter_name(cfg.drafter) << ", "
+                             << rollback_name(rb) << ", k " << k
                              << (cfg.len == DraftLength::Adaptive ? " adaptive" : ""));
-                SpeculativeDecoder spec(m->w, c, ctx, k, rb, cfg.len);
+                SpeculativeDecoder spec(m->w, c, ctx, k, rb, cfg.len, cfg.drafter);
                 spec.prefill(prompt);
                 const std::vector<std::int32_t> got = spec.generate(kNew, kImEnd);
                 ASSERT_EQ(got, greedy);
@@ -670,6 +677,68 @@ TEST(E2E, SpeculativeEqualsGreedy) {
     EXPECT_GT(rollbacks, 0) << "no draft was ever rejected: rollback wasn't exercised";
 }
 
+// The MTP drafter's bookkeeping: after a speculative run its cache must hold exactly what the
+// block computes over the final sequence in one batch (row i: hidden state i, token i + 1),
+// and nothing from rejected or chained drafts. Verify-pass hidden states come from the
+// small-batch GEMV and the batch from the GEMM, so equal within tolerance, not bits; a row
+// from a wrong position or a dropped draft would be off by far more.
+TEST(E2E, MtpDraftCacheEqualsBatch) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("code"), m);
+    if (!m->w.mtp) GTEST_SKIP() << "no MTP block in this checkpoint";
+    const ModelConfig& c = m->cfg;
+    const std::vector<std::int32_t> prompt = Golden("code").ids("tokens");
+    constexpr std::int64_t kNew = 64;
+    const auto ctx = static_cast<std::int64_t>(prompt.size()) + kNew + 8;
+    SpeculativeDecoder spec(m->w, c, ctx, 3, Rollback::Replay, DraftLength::Fixed, Drafter::Mtp);
+    spec.prefill(prompt);
+    const std::vector<std::int32_t> got = spec.generate(kNew, kImEnd);
+    ASSERT_GT(spec.stats().mtp_accepted, 0);
+    ASSERT_LT(spec.stats().mtp_accepted, spec.stats().mtp_drafted) << "no rejection exercised";
+
+    const std::int64_t T = spec.state().pos;
+    const KVCache& got_kv = spec.mtp_cache();
+    ASSERT_EQ(got_kv.len + spec.mtp_pending(), T);
+    const std::vector<std::int32_t>& seq = spec.context();  // T absorbed + the last token
+    ASSERT_GE(static_cast<std::int64_t>(seq.size()), T);
+
+    ModelState st = make_state(c, T);
+    Workspace ws = make_workspace(c, kDefaultChunk, T);
+    Tensor logits({c.vocab});
+    Tensor hidden({T, c.hidden});
+    forward_hidden(m->w, c, std::span<const std::int32_t>(seq.data(), static_cast<std::size_t>(T)),
+                   st, ws, logits.view(), hidden.view());
+    const std::int64_t N = got_kv.len;
+    KVCache want = make_kv_cache(c, N);
+    Tensor out({N, c.hidden});
+    mtp_forward(m->w, c, hidden.view().slice(0, N),
+                std::span<const std::int32_t>(seq.data() + 1, static_cast<std::size_t>(N)), want,
+                ws, out.view());
+    double num = 0;
+    double den = 0;
+    for (std::int64_t p = 0; p < N; ++p) {
+        for (std::int64_t h = 0; h < want.kv_heads(); ++h) {
+            for (std::int64_t i = 0; i < want.head_dim(); ++i) {
+                for (const auto& [a, b] : {std::pair{got_kv.key(p, h)[i], want.key(p, h)[i]},
+                                           std::pair{got_kv.value(p, h)[i], want.value(p, h)[i]}}) {
+                    num = std::max(num, static_cast<double>(std::abs(a - b)));
+                    den = std::max(den, static_cast<double>(std::abs(b)));
+                }
+            }
+        }
+    }
+    const double rel = num / den;
+    std::printf("[mtp draft] %lld cache rows after %zu tokens (%lld of %lld MTP drafts "
+                "accepted): rel %.2e vs one batch\n",
+                static_cast<long long>(N), got.size(),
+                static_cast<long long>(spec.stats().mtp_accepted),
+                static_cast<long long>(spec.stats().mtp_drafted), rel);
+    EXPECT_LE(rel, kTol);
+}
+
 // Index just past the last "<|im_start|>assistant\n" (248045 74455 198) in ids.
 std::int64_t assistant_header_end(std::span<const std::int32_t> ids) {
     for (std::int64_t i = static_cast<std::int64_t>(ids.size()) - 3; i >= 0; --i) {
@@ -701,17 +770,29 @@ std::vector<std::int32_t> greedy_from_scratch(const Model& m, std::span<const st
 // get from the whole conversation computed from scratch. Three turns: a first one; a second
 // whose conversation re-renders the first reply (diverging right after the assistant header,
 // as Qwen's template does), which resumes from the snapshot there; and a third that extends
-// exactly what the state holds, which just continues.
+// exactly what the state holds, which just continues. With prompt-lookup drafts, and with the
+// MTP block too, whose cache has to follow the session back to the snapshot.
+void chat_turns(const Model& mm, Drafter drafter);
+
 TEST(E2E, ChatTurnEqualsFromScratch) {
 #ifndef NDEBUG
     if (!env_on("BIBBITY_GOLDEN_ALL"))
         GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
 #endif
     BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    for (const Drafter drafter : {Drafter::PromptLookup, Drafter::Both}) {
+        if (drafter != Drafter::PromptLookup && !m->w.mtp) continue;
+        SCOPED_TRACE(drafter_name(drafter));
+        chat_turns(*m, drafter);
+    }
+}
+
+void chat_turns(const Model& mm, Drafter drafter) {
+    const Model* m = &mm;
     constexpr std::int64_t kNew = 24;
     const std::vector<std::int32_t> p1 = Golden("short_chat").ids("tokens");
     const std::vector<std::int32_t> question = Golden("code").ids("tokens");
-    ChatSession chat(m->w, m->cfg, 1024, std::nullopt);
+    ChatSession chat(m->w, m->cfg, 1024, std::nullopt, drafter);
     std::vector<std::int32_t> streamed;
     auto keep = [&](std::int32_t t) { streamed.push_back(t); };
 

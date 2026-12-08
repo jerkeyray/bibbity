@@ -54,8 +54,8 @@ def header_end(ids: list[int], header: list[int]) -> int:
 
 
 class Worker:
-    def __init__(self, binary: Path, model_dir: Path, ctx: int, sample: bool, seed: int):
-        cmd = [str(binary), "chat-worker", str(model_dir), "--ctx", str(ctx)]
+    def __init__(self, binary: Path, model_dir: Path, ctx: int, sample: bool, seed: int, drafter: str):
+        cmd = [str(binary), "chat-worker", str(model_dir), "--ctx", str(ctx), "--drafter", drafter]
         if sample:
             cmd += ["--sample", "--seed", str(seed)]
         self.proc = subprocess.Popen(
@@ -191,6 +191,12 @@ def main() -> None:
     ap.add_argument("--max-new", type=int, default=1024, help="max tokens per reply")
     ap.add_argument("--sample", action="store_true", help="Qwen's recommended sampling instead of greedy")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument(
+        "--drafter",
+        choices=["lookup", "mtp", "both"],
+        default="lookup",
+        help="where greedy replies get their speculative drafts",
+    )
     ap.add_argument("--system", help="system prompt")
     args = ap.parse_args()
 
@@ -198,7 +204,7 @@ def main() -> None:
     header = tok.encode(ASSISTANT_HEADER, add_special_tokens=False)
     eos = tok.convert_tokens_to_ids(IM_END)
     screen = Screen()
-    worker = Worker(args.binary, args.model_dir, args.ctx, args.sample, args.seed)
+    worker = Worker(args.binary, args.model_dir, args.ctx, args.sample, args.seed, args.drafter)
 
     system = args.system
     messages: list[dict] = [{"role": "system", "content": system}] if system else []

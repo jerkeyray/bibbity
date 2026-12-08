@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "layers/delta_rule.h"
+#include "model/mtp.h"
 #include "ops/ops.h"
 #include "runtime/check.h"
 
@@ -43,14 +44,48 @@ void draft_prompt_lookup(std::span<const std::int32_t> context, std::int64_t max
     }
 }
 
+const char* drafter_name(Drafter d) {
+    switch (d) {
+    case Drafter::PromptLookup:
+        return "lookup";
+    case Drafter::Mtp:
+        return "mtp";
+    case Drafter::Both:
+        return "both";
+    }
+    return "?";
+}
+
+namespace {
+// Pending hidden rows the MTP block can hold before they're pushed through it. Two prefill
+// chunks: a full chunk always fits after a flush, which keeps one row.
+constexpr std::int64_t kPendingRows = 2 * kDefaultChunk;
+constexpr double kAlphaP = 0.2;     // EMA weight of each accept/reject observation
+constexpr double kAlphaCost = 0.1;  // EMA weight of each timing
+constexpr std::int64_t kProbeEvery = 16;  // plain steps between MTP probes when it's off
+// Up to this many rows go through the MTP block in small-batch pieces; more take the GEMM.
+// A 2..8-row GEMM costs about as much as a 256-row one (~3 ms on bf16 weights), the
+// small-batch GEMV ~0.5 ms per 8 rows.
+constexpr std::int64_t kSmallRowsMax = 4 * ops::kSmallBatchMax;
+
+void ema(double& v, double x, double alpha) { v = v == 0 ? x : v + alpha * (x - v); }
+
+void trim_kv(ModelState& s, std::int64_t pos) {
+    for (KVCache& kv : s.kv) {
+        if (!kv.k.empty()) kv.len = pos;
+    }
+}
+}  // namespace
+
 SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig& c,
                                        std::int64_t max_context, std::int64_t max_draft,
-                                       Rollback rollback, DraftLength length)
+                                       Rollback rollback, DraftLength length, Drafter drafter)
     : w_(w),
       c_(c),
       max_draft_(max_draft),
       rollback_(rollback),
       length_(length),
+      drafter_(drafter),
       state_(make_state(c, max_context)),
       ws_(make_workspace(c, kDefaultChunk, max_context)),
       logits_({c.vocab}),
@@ -61,31 +96,44 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
                   "SpeculativeDecoder: max_draft must be 1 to kSmallBatchMax - 1");
     if (rollback_ == Rollback::Replay) enable_recurrence_log(state_, max_draft + 1);
     snapshot_into(state_, snap_);  // allocate the snapshot buffers once
+    p_lookup_.fill(0.5);
+    p_mtp_.fill(0.5);
+    if (uses_mtp()) {
+        BIBBITY_CHECK(w.mtp.has_value(), "SpeculativeDecoder: this checkpoint has no MTP block");
+        mtp_kv_ = make_kv_cache(c, max_context);
+        pend_ = Tensor({kPendingRows, c.hidden});
+        mtp_out_ = Tensor({kPendingRows, c.hidden});
+        chain_ = Tensor({2, c.hidden});
+        mtp_head_ = Tensor({1, c.vocab});
+        verify_h_ = Tensor({max_draft + 1, c.hidden});
+        mark_row_ = Tensor({1, c.hidden});
+    }
 }
 
-namespace {
-constexpr double kAlphaP = 0.2;     // EMA weight of each accept/reject observation
-constexpr double kAlphaCost = 0.1;  // EMA weight of each timing
-
-void ema(double& v, double x, double alpha) { v = v == 0 ? x : v + alpha * (x - v); }
-}  // namespace
-
-// Each draft token examined is one accept/reject trial.
-void SpeculativeDecoder::observe(std::int64_t accepted, std::int64_t rejected) {
-    for (std::int64_t i = 0; i < accepted; ++i) p_ += kAlphaP * (1.0 - p_);
-    for (std::int64_t i = 0; i < rejected; ++i) p_ += kAlphaP * (0.0 - p_);
+// Each draft token examined is one accept/reject trial at its depth: the first `accepted`
+// were accepted, and if `rejected`, the next one wasn't (later ones were never examined).
+void SpeculativeDecoder::observe(DepthP& p, std::int64_t accepted, bool rejected) {
+    for (std::int64_t i = 0; i < accepted; ++i) {
+        auto& pi = p[static_cast<std::size_t>(i)];
+        pi += kAlphaP * (1.0 - pi);
+    }
+    if (rejected) {
+        auto& pi = p[static_cast<std::size_t>(accepted)];
+        pi += kAlphaP * (0.0 - pi);
+    }
 }
 
-std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap) const {
+std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap, const DepthP& p,
+                                          double draft_ms) const {
     if (length_ == DraftLength::Fixed) return cap;
     const double d = step_ms_ > 0 ? step_ms_ : 1.0;
-    const double s = slope_ms_ > 0 ? slope_ms_ : 0.3 * d;
+    const double s = (slope_ms_ > 0 ? slope_ms_ : 0.3 * d) + draft_ms;
     std::int64_t best_k = 0;
     double best = 1.0 / d;  // k = 0: one token per plain step
-    double expected = 1.0;  // 1 + p + ... + p^k
-    double pk = 1.0;
+    double expected = 1.0;  // 1 + P_1 + ... + P_k
+    double pk = 1.0;        // P_k
     for (std::int64_t k = 1; k <= cap; ++k) {
-        pk *= p_;
+        pk *= p[static_cast<std::size_t>(k - 1)];
         expected += pk;
         const double cost =
             d + s * static_cast<double>(k) + snapshot_ms_ + rollback_ms_ * (1.0 - pk);
@@ -97,15 +145,140 @@ std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap) const {
     return best_k;
 }
 
+void SpeculativeDecoder::reset() {
+    reset_state(state_);
+    context_.clear();
+    mtp_kv_.len = 0;
+    pend_n_ = 0;
+    mark_pos_ = -1;
+    shadow_ = -1;
+}
+
 void SpeculativeDecoder::prefill(std::span<const std::int32_t> prompt) {
-    context_.assign(prompt.begin(), prompt.end());
-    forward(w_, c_, prompt, state_, ws_, logits_.view());
+    reset();
+    absorb(prompt);
+}
+
+void SpeculativeDecoder::absorb(std::span<const std::int32_t> ids) {
+    BIBBITY_CHECK(static_cast<std::int64_t>(context_.size()) >= state_.pos,
+                  "SpeculativeDecoder: context shorter than the state");
+    context_.resize(static_cast<std::size_t>(state_.pos));
+    context_.insert(context_.end(), ids.begin(), ids.end());
+    shadow_ = -1;
+    if (!uses_mtp()) {
+        forward(w_, c_, ids, state_, ws_, logits_.view());
+        return;
+    }
+    // In chunk-sized pieces, so the hidden rows land straight in the pending buffer.
+    for (std::size_t at = 0; at < ids.size();) {
+        const auto n = static_cast<std::int64_t>(
+            std::min<std::size_t>(ids.size() - at, static_cast<std::size_t>(ws_.max_chunk)));
+        if (pend_n_ + n > kPendingRows) flush_pending();
+        forward_hidden(w_, c_, ids.subspan(at, static_cast<std::size_t>(n)), state_, ws_,
+                       logits_.view(), pend_.view().slice(pend_n_, pend_n_ + n));
+        pend_n_ += n;
+        at += static_cast<std::size_t>(n);
+    }
+    flush_pending();  // the block's share of prefill belongs to prefill, not the first draft
+}
+
+void SpeculativeDecoder::save_mark() {
+    snapshot_into(state_, mark_);
+    mark_pos_ = state_.pos;
+    if (!uses_mtp()) return;
+    flush_pending();  // leaves the last position's row, whose next token isn't known yet
+    mark_mtp_len_ = mtp_kv_.len;
+    if (pend_n_ > 0) std::copy_n(pend_.data(), c_.hidden, mark_row_.data());
+}
+
+void SpeculativeDecoder::rewind_to_mark() {
+    BIBBITY_CHECK(mark_pos_ >= 0, "SpeculativeDecoder: no mark to rewind to");
+    restore_checkpoint(mark_, state_);  // DeltaNet state; sets state_.pos
+    trim_kv(state_, mark_pos_);
+    context_.resize(static_cast<std::size_t>(mark_pos_));
+    shadow_ = -1;
+    if (!uses_mtp()) return;
+    mtp_kv_.len = mark_mtp_len_;
+    pend_n_ = mark_pos_ - mark_mtp_len_;
+    if (pend_n_ > 0) std::copy_n(mark_row_.data(), c_.hidden, pend_.data());
+}
+
+// mtp_forward, with short inputs sent through the small-batch GEMV a piece at a time.
+void SpeculativeDecoder::mtp_rows(ConstTensorView hidden, std::span<const std::int32_t> next,
+                                  TensorView out) {
+    const std::int64_t n = hidden.shape(0);
+    if (n > kSmallRowsMax) {
+        mtp_forward(w_, c_, hidden, next, mtp_kv_, ws_, out);
+        return;
+    }
+    const ops::SmallBatchScope small;
+    for (std::int64_t at = 0; at < n; at += ops::kSmallBatchMax) {
+        const std::int64_t to = std::min(n, at + ops::kSmallBatchMax);
+        mtp_forward(w_, c_, hidden.slice(at, to),
+                    next.subspan(static_cast<std::size_t>(at), static_cast<std::size_t>(to - at)),
+                    mtp_kv_, ws_, out.slice(at, to));
+    }
+}
+
+// Append hidden rows for the next positions; push older ones through the block if full.
+void SpeculativeDecoder::push_pending(ConstTensorView rows) {
+    const std::int64_t n = rows.shape(0);
+    if (pend_n_ + n > kPendingRows) flush_pending();
+    std::copy_n(rows.data(), n * c_.hidden, pend_.data() + pend_n_ * c_.hidden);
+    pend_n_ += n;
+}
+
+// Run every pending row whose next token is known (all but the last) through the block.
+void SpeculativeDecoder::flush_pending() {
+    if (pend_n_ <= 1) return;
+    const std::int64_t n = pend_n_ - 1;
+    const std::int64_t first = mtp_kv_.len;  // position of pending row 0
+    const std::span<const std::int32_t> next(context_.data() + first + 1,
+                                             static_cast<std::size_t>(n));
+    mtp_rows(pend_.view().slice(0, n), next, mtp_out_.view().slice(0, n));
+    std::copy_n(pend_.data() + n * c_.hidden, c_.hidden, pend_.data());
+    pend_n_ = 1;
+}
+
+// Up to k tokens after g, the token context_ ends with (the state has absorbed all before it).
+// Returns the time spent guessing, after the catch-up: what drafting adds to a step. The
+// catch-up is owed for every token whether or not it's drafted, so it's no cost of drafting.
+double SpeculativeDecoder::draft_mtp(std::int64_t k, std::vector<std::int32_t>& out) {
+    out.clear();
+    const std::int64_t n = pend_n_;
+    BIBBITY_CHECK(n >= 1 && mtp_kv_.len + n == state_.pos,
+                  "SpeculativeDecoder: MTP cache out of step with the state");
+    const std::int64_t keep_len = state_.pos;  // the rows that pair real hidden states
+    // Catch up: the pending rows, the last one paired with g. Its output is the first draft.
+    mtp_rows(pend_.view().slice(0, n),
+             std::span<const std::int32_t>(context_.data() + mtp_kv_.len + 1,
+                                           static_cast<std::size_t>(n)),
+             mtp_out_.view().slice(0, n));
+    pend_n_ = 0;
+    const auto t_guess = Clock::now();
+    ConstTensorView y = mtp_out_.view().slice(n - 1, n);
+    for (std::int64_t i = 0; i < k; ++i) {
+        ops::linear(y, w_.embed, mtp_head_.view());
+        const std::int32_t d = argmax(mtp_head_.view());
+        out.push_back(d);
+        if (i + 1 == k) break;
+        // Chain: the block's own output stands in for the main model's hidden state.
+        const TensorView next = chain_.view().slice(i % 2, i % 2 + 1);
+        const std::int32_t one[] = {d};
+        mtp_forward(w_, c_, y, one, mtp_kv_, ws_, next);
+        y = next;
+    }
+    mtp_kv_.len = keep_len;  // drop the chained rows
+    return ms_since(t_guess);
 }
 
 std::vector<std::int32_t> SpeculativeDecoder::generate_sampled(
     std::int64_t max_new, std::int32_t eos, Sampler& sampler,
     const std::function<void(std::int32_t)>& on_token) {
     const auto t_start = Clock::now();
+    BIBBITY_CHECK(static_cast<std::int64_t>(context_.size()) >= state_.pos,
+                  "SpeculativeDecoder: context shorter than the state");
+    context_.resize(static_cast<std::size_t>(state_.pos));
     std::vector<std::int32_t> out;
     while (static_cast<std::int64_t>(out.size()) < max_new) {
         const std::int32_t g = sampler.sample(logits_.view());
@@ -113,10 +286,16 @@ std::vector<std::int32_t> SpeculativeDecoder::generate_sampled(
         out.push_back(g);
         context_.push_back(g);
         if (on_token) on_token(g);
-        if (on_token) on_token(g);
         if (g == eos || static_cast<std::int64_t>(out.size()) == max_new) break;
         const std::int32_t one[] = {g};
-        forward(w_, c_, one, state_, ws_, logits_.view());
+        if (uses_mtp()) {
+            if (pend_n_ + 1 > kPendingRows) flush_pending();
+            forward_hidden(w_, c_, one, state_, ws_, logits_.view(),
+                           pend_.view().slice(pend_n_, pend_n_ + 1));
+            ++pend_n_;
+        } else {
+            forward(w_, c_, one, state_, ws_, logits_.view());
+        }
         ++stats_.plain_steps;
     }
     stats_.total_ms += ms_since(t_start);
@@ -126,13 +305,16 @@ std::vector<std::int32_t> SpeculativeDecoder::generate_sampled(
 std::vector<std::int32_t> SpeculativeDecoder::generate(
     std::int64_t max_new, std::int32_t eos, const std::function<void(std::int32_t)>& on_token) {
     const auto t_start = Clock::now();
+    BIBBITY_CHECK(static_cast<std::int64_t>(context_.size()) >= state_.pos,
+                  "SpeculativeDecoder: context shorter than the state");
+    context_.resize(static_cast<std::size_t>(state_.pos));  // drop an unabsorbed last token
     std::vector<std::int32_t> out;
     while (static_cast<std::int64_t>(out.size()) < max_new) {
         const std::int32_t g = argmax(logits_.view());
-        if (shadow_ >= 0) {  // the free guess made during the last plain step
+        if (shadow_ >= 0) {  // prompt lookup's free guess from the last plain step
             ++stats_.shadows;
             stats_.shadow_hits += shadow_ == g ? 1 : 0;
-            observe(shadow_ == g ? 1 : 0, shadow_ == g ? 0 : 1);
+            observe(p_lookup_, shadow_ == g ? 1 : 0, shadow_ != g);
             shadow_ = -1;
         }
         out.push_back(g);
@@ -140,18 +322,43 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
         if (on_token) on_token(g);
         if (g == eos || static_cast<std::int64_t>(out.size()) == max_new) break;
 
+        // Pick a draft: prompt lookup if it's on and finds something worth checking, else the
+        // MTP block if it's on. Whatever lookup would have guessed is kept as a shadow.
         const std::int64_t budget = max_new - static_cast<std::int64_t>(out.size());
-        const std::int64_t k = choose_k(std::min(max_draft_, budget));
+        const std::int64_t cap = std::min(max_draft_, budget);
         draft_.clear();
-        if (k > 0) draft_prompt_lookup(context_, k, draft_);
-        if (draft_.empty()) {
-            if (length_ == DraftLength::Adaptive) {
-                draft_prompt_lookup(context_, 1, guess_);
-                if (!guess_.empty()) shadow_ = guess_[0];
+        bool from_mtp = false;
+        std::int32_t lookup_guess = -1;
+        if (drafter_ != Drafter::Mtp) {
+            const std::int64_t k = choose_k(cap, p_lookup_, 0.0);
+            draft_prompt_lookup(context_, std::max<std::int64_t>(k, 1), draft_);
+            if (!draft_.empty()) lookup_guess = draft_[0];
+            if (k == 0) draft_.clear();
+        }
+        if (draft_.empty() && uses_mtp()) {
+            std::int64_t k = choose_k(cap, p_mtp_, mtp_ms_);
+            if (k == 0 && ++since_probe_ >= kProbeEvery) k = 1;
+            if (k > 0) {
+                since_probe_ = 0;
+                const auto t0 = Clock::now();
+                const double guess_ms = draft_mtp(k, draft_);
+                stats_.draft_ms += ms_since(t0);
+                ema(mtp_ms_, guess_ms / static_cast<double>(k), kAlphaCost);
+                from_mtp = true;
             }
+        }
+        if (draft_.empty()) {
+            if (length_ == DraftLength::Adaptive) shadow_ = lookup_guess;
             const auto t_step = Clock::now();
             const std::int32_t one[] = {g};
-            forward(w_, c_, one, state_, ws_, logits_.view());
+            if (uses_mtp()) {
+                if (pend_n_ + 1 > kPendingRows) flush_pending();
+                forward_hidden(w_, c_, one, state_, ws_, logits_.view(),
+                               pend_.view().slice(pend_n_, pend_n_ + 1));
+                ++pend_n_;
+            } else {
+                forward(w_, c_, one, state_, ws_, logits_.view());
+            }
             ema(step_ms_, ms_since(t_step), kAlphaCost);
             ++stats_.plain_steps;
             continue;
@@ -174,7 +381,8 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
 
         t0 = Clock::now();
         const TensorView p = verify_.view().slice(0, n);
-        forward_verify(w_, c_, chunk_, state_, ws_, p);
+        forward_verify(w_, c_, chunk_, state_, ws_, p,
+                       uses_mtp() ? verify_h_.view().slice(0, n) : TensorView());
         const double verify_ms = ms_since(t0);
         stats_.verify_ms += verify_ms;
         if (step_ms_ > 0) {
@@ -187,7 +395,20 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
         ++stats_.verifies;
         stats_.drafted += n - 1;
         stats_.accepted += a;
-        observe(a, a < n - 1 ? 1 : 0);
+        if (from_mtp) {
+            stats_.mtp_drafted += n - 1;
+            stats_.mtp_accepted += a;
+            observe(p_mtp_, a, a < n - 1);
+            // The token after g is now known: score lookup's guess against it for free.
+            if (lookup_guess >= 0 && length_ == DraftLength::Adaptive) {
+                const bool hit = lookup_guess == argmax(p.row(0));
+                ++stats_.shadows;
+                stats_.shadow_hits += hit ? 1 : 0;
+                observe(p_lookup_, hit ? 1 : 0, !hit);
+            }
+        } else {
+            observe(p_lookup_, a, a < n - 1);
+        }
         bool stop = false;
         for (std::int64_t i = 0; i < a && !stop; ++i) {
             const std::int32_t d = draft_[static_cast<std::size_t>(i)];
@@ -197,7 +418,6 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
             stop = d == eos;
         }
         std::copy_n(p.row(a).data(), c_.vocab, logits_.data());
-        if (stop) break;
         if (a < n - 1) {
             t0 = Clock::now();
             roll_back(chunk_, a + 1);
@@ -206,6 +426,8 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
             ema(rollback_ms_, rb_ms, kAlphaCost);
             ++stats_.rollbacks;
         }
+        if (uses_mtp()) push_pending(verify_h_.view().slice(0, a + 1));
+        if (stop) break;
     }
     stats_.total_ms += ms_since(t_start);
     return out;
@@ -217,9 +439,7 @@ void SpeculativeDecoder::roll_back(std::span<const std::int32_t> chunk, std::int
     const std::int64_t pos = snap_.pos + keep;
     if (rollback_ == Rollback::Recompute) {
         restore_checkpoint(snap_, state_);
-        for (KVCache& kv : state_.kv) {
-            if (!kv.k.empty()) kv.len = snap_.pos;
-        }
+        trim_kv(state_, snap_.pos);
         forward_verify(w_, c_, chunk.first(static_cast<std::size_t>(keep)), state_, ws_,
                        redo_.view().slice(0, keep));
         return;
@@ -252,9 +472,7 @@ void SpeculativeDecoder::roll_back(std::span<const std::int32_t> chunk, std::int
         }
         d.logged = snap_logged_ + keep;
     }
-    for (KVCache& kv : state_.kv) {
-        if (!kv.k.empty()) kv.len = pos;
-    }
+    trim_kv(state_, pos);
     state_.pos = pos;
 }
 

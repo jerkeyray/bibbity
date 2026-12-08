@@ -15,7 +15,8 @@
 // to computing the whole conversation from scratch (E2E.ChatTurnEqualsFromScratch).
 //
 // Greedy replies use speculative decoding with adaptive draft length; sampled replies use
-// plain decode steps.
+// plain decode steps. The snapshot and the drafter's own state (the MTP block's cache) live in
+// the SpeculativeDecoder, which keeps them in step.
 
 #include <cstdint>
 #include <functional>
@@ -26,7 +27,6 @@
 #include "model/speculative.h"
 #include "model/weights.h"
 #include "sample/sampler.h"
-#include "state/checkpoint.h"
 
 namespace bibbity {
 
@@ -43,9 +43,9 @@ struct TurnStats {
 
 class ChatSession {
   public:
-    // sampling: nullopt = greedy (with speculative decoding).
+    // sampling: nullopt = greedy (with speculative decoding, drafts from `drafter`).
     ChatSession(const ModelWeights& w, const ModelConfig& c, std::int64_t max_context,
-                std::optional<SamplingParams> sampling);
+                std::optional<SamplingParams> sampling, Drafter drafter = Drafter::PromptLookup);
 
     // conversation: every token id so far, ending with the assistant's turn header (and
     // thinking tags). header_end: index just past "<|im_start|>assistant\n" of this turn, where
@@ -58,13 +58,9 @@ class ChatSession {
     std::int64_t max_context() const { return max_context_; }
 
   private:
-    const ModelWeights& w_;
-    const ModelConfig& c_;
     std::int64_t max_context_;
     std::optional<Sampler> sampler_;
     SpeculativeDecoder spec_;
-    StateCheckpoint snap_;  // DeltaNet state at snap_pos_ (valid if snap_pos_ > 0)
-    std::int64_t snap_pos_ = 0;
 };
 
 }  // namespace bibbity

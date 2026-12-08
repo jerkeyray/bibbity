@@ -42,25 +42,34 @@ void run_spec_bench(const ModelWeights& w, const ModelConfig& c,
     const double greedy_tps = n / (greedy_ms / 1e3);
     std::printf("\n%zu-token prompt, %zu tokens generated. Greedy: %.1f tok/s (%.1f ms/token).\n\n",
                 prompt.size(), greedy.size(), greedy_tps, greedy_ms / n);
-    std::printf("| draft k | rollback | tok/s | speedup | accepted / drafted | tokens per "
-                "verify | verify ms | snapshot ms | rollback ms | same output |\n");
-    std::printf("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    std::printf("| drafter | draft k | rollback | tok/s | speedup | accepted / drafted | tokens "
+                "per verify | draft ms | verify ms | snapshot ms | rollback ms | same output |\n");
+    std::printf("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     struct Run {
+        Drafter drafter;
         std::int64_t k;
         Rollback rb;
         DraftLength len;
     };
+    constexpr Drafter kLookup = Drafter::PromptLookup;
     const Run runs[] = {
-        {3, Rollback::Recompute, DraftLength::Fixed}, {3, Rollback::Replay, DraftLength::Fixed},
-        {5, Rollback::Recompute, DraftLength::Fixed}, {5, Rollback::Replay, DraftLength::Fixed},
-        {7, Rollback::Recompute, DraftLength::Fixed}, {7, Rollback::Replay, DraftLength::Fixed},
-        {7, Rollback::Replay, DraftLength::Adaptive},
+        {kLookup, 3, Rollback::Recompute, DraftLength::Fixed},
+        {kLookup, 3, Rollback::Replay, DraftLength::Fixed},
+        {kLookup, 7, Rollback::Recompute, DraftLength::Fixed},
+        {kLookup, 7, Rollback::Replay, DraftLength::Fixed},
+        {kLookup, 7, Rollback::Replay, DraftLength::Adaptive},
+        {Drafter::Mtp, 1, Rollback::Replay, DraftLength::Fixed},
+        {Drafter::Mtp, 2, Rollback::Replay, DraftLength::Fixed},
+        {Drafter::Mtp, 3, Rollback::Replay, DraftLength::Fixed},
+        {Drafter::Mtp, 7, Rollback::Replay, DraftLength::Adaptive},
+        {Drafter::Both, 7, Rollback::Replay, DraftLength::Adaptive},
     };
     for (const Run& run : runs) {
+        if (run.drafter != kLookup && !w.mtp) continue;
         {
             const std::int64_t k = run.k;
             const Rollback rb = run.rb;
-            SpeculativeDecoder spec(w, c, ctx, k, rb, run.len);
+            SpeculativeDecoder spec(w, c, ctx, k, rb, run.len, run.drafter);
             spec.prefill(prompt);
             const std::vector<std::int32_t> got = spec.generate(max_new, kImEnd);
             const SpecStats& s = spec.stats();
@@ -70,20 +79,21 @@ void run_spec_bench(const ModelWeights& w, const ModelConfig& c,
             char kname[32];
             const char* fmt = run.len == DraftLength::Adaptive ? "adaptive <= %lld" : "%lld";
             std::snprintf(kname, sizeof(kname), fmt, static_cast<long long>(k));
-            std::printf("| %s | %s | %.1f | %.2fx | %lld / %lld (%.0f%%) | %.2f | %.1f | %.2f | "
-                        "%.2f | %s |\n",
-                        kname, rollback_name(rb), tps, tps / greedy_tps,
+            std::printf("| %s | %s | %s | %.1f | %.2fx | %lld / %lld (%.0f%%) | %.2f | %.2f | "
+                        "%.1f | %.2f | %.2f | %s |\n",
+                        drafter_name(run.drafter), kname, rollback_name(rb), tps, tps / greedy_tps,
                         static_cast<long long>(s.accepted), static_cast<long long>(s.drafted),
                         s.drafted > 0 ? 100.0 * static_cast<double>(s.accepted) /
                                             static_cast<double>(s.drafted)
                                       : 0.0,
-                        1.0 + static_cast<double>(s.accepted) / v, s.verify_ms / v,
+                        1.0 + static_cast<double>(s.accepted) / v, s.draft_ms / v, s.verify_ms / v,
                         s.snapshot_ms / v, s.rollback_ms / r, got == greedy ? "yes" : "NO");
             std::fflush(stdout);
         }
     }
-    std::printf("\nPer verify (mean): verify = one forward over g + k drafts; snapshot = copying "
-                "the 20.2 MB DeltaNet state; rollback = per rejection.\n");
+    std::printf("\nPer verify (mean): draft = the MTP block catching up and guessing k tokens "
+                "(prompt lookup is free); verify = one forward over g + k drafts; snapshot = "
+                "copying the 20.2 MB DeltaNet state; rollback = per rejection.\n");
 }
 
 }  // namespace bibbity

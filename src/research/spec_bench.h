@@ -1,6 +1,7 @@
 #pragma once
-// Speculative decoding with recurrent-state rollback: greedy vs speculative (prompt-lookup
-// drafts, k = 3, 5, 7) with both rollbacks, on one prompt. Prints markdown: decode speed,
+// Speculative decoding with recurrent-state rollback: greedy vs speculative on one prompt, with
+// prompt-lookup drafts (k = 3, 7, both rollbacks, and adaptive) and, if the checkpoint has one,
+// MTP drafts (k = 1, 2, 3, adaptive) and both drafters together. Prints markdown: decode speed,
 // how many drafts were accepted, and where the time went (verify, snapshot, rollback).
 
 #include <cstdint>
