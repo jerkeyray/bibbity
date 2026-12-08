@@ -21,7 +21,9 @@
 //   Mtp           the checkpoint's MTP block (model/mtp.h): one attention layer that reads the
 //                 main model's last hidden state and guesses the token after next, chained for
 //                 longer drafts; always has a guess, costs a layer plus the output layer per token
-//   Both          prompt lookup when it finds a match, the MTP block otherwise
+//   Both          whichever the cost model below expects to give more tokens per millisecond
+//                 (prompt lookup only when it finds a match); fixed length: lookup when it
+//                 finds a match, the MTP block otherwise
 //
 // The MTP block has its own KV cache, one row per position: row i pairs the main model's hidden
 // state at i with token i + 1. A row can only be made once token i + 1 is certain, so the newest
@@ -48,6 +50,7 @@
 // Output is identical to greedy decoding, token for token, and so is the state
 // (E2E.SpeculativeEqualsGreedy).
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -71,6 +74,10 @@ enum class DraftLength { Fixed, Adaptive };
 
 enum class Drafter { PromptLookup, Mtp, Both };
 const char* drafter_name(Drafter d);
+
+// Token ids the MTP draft scores by default: the first 32K (plus the end-of-turn token). See
+// mtp_draft_token in model/mtp.h; verification always uses the full vocabulary.
+inline constexpr std::int64_t kDefaultDraftVocab = 32768;
 
 // Prompt lookup: find the latest earlier occurrence of the context's last n tokens (n = 3,
 // then 2, then 1) and propose up to max_k tokens that followed it. `out` is cleared first;
@@ -121,6 +128,11 @@ class SpeculativeDecoder {
     // mark must be unchanged since. logits() is not restored: absorb() something next.
     void save_mark();
     void rewind_to_mark();
+
+    // How many token ids (the lowest ones) the MTP draft scores, plus generate()'s eos;
+    // >= vocab means all of them. Only changes the drafts, never the output.
+    void set_draft_vocab(std::int64_t n) { draft_vocab_ = std::min(n, c_.vocab); }
+    std::int64_t draft_vocab() const { return draft_vocab_; }
     std::int64_t mark_pos() const { return mark_pos_; }  // -1: no mark
 
     // Greedy-decode up to max_new tokens (stops after eos), drafting as it goes. on_token, if
@@ -149,12 +161,16 @@ class SpeculativeDecoder {
     bool uses_mtp() const { return drafter_ != Drafter::PromptLookup; }
     void roll_back(std::span<const std::int32_t> chunk, std::int64_t keep);
     using DepthP = std::array<double, ops::kSmallBatchMax>;  // p_i for depths 1..max_draft
-    std::int64_t choose_k(std::int64_t cap, const DepthP& p, double draft_ms) const;
+    struct Choice {
+        std::int64_t k = 0;
+        double rate = 0;  // expected tokens per ms with that k
+    };
+    Choice choose_k(std::int64_t cap, const DepthP& p, double draft_ms) const;
     static void observe(DepthP& p, std::int64_t accepted, bool rejected);
     void push_pending(ConstTensorView rows);
     void flush_pending();
     void mtp_rows(ConstTensorView hidden, std::span<const std::int32_t> next, TensorView out);
-    double draft_mtp(std::int64_t k, std::vector<std::int32_t>& out);
+    double draft_mtp(std::int64_t k, std::int32_t eos, std::vector<std::int32_t>& out);
 
     const ModelWeights& w_;
     const ModelConfig& c_;
@@ -187,7 +203,8 @@ class SpeculativeDecoder {
     std::int64_t pend_n_ = 0;
     Tensor mtp_out_;    // [kPendingRows, hidden]
     Tensor chain_;      // [2, hidden]
-    Tensor mtp_head_;   // [1, vocab]
+    Tensor mtp_head_;   // [vocab + 1]: the draft's logits
+    std::int64_t draft_vocab_ = 0;
     Tensor verify_h_;   // [max_draft + 1, hidden]: verify's final-norm rows
     // The mark: DeltaNet state and position, MTP cache length and pending row.
     StateCheckpoint mark_;

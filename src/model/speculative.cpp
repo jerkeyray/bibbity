@@ -96,6 +96,7 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
                   "SpeculativeDecoder: max_draft must be 1 to kSmallBatchMax - 1");
     if (rollback_ == Rollback::Replay) enable_recurrence_log(state_, max_draft + 1);
     snapshot_into(state_, snap_);  // allocate the snapshot buffers once
+    draft_vocab_ = std::min(kDefaultDraftVocab, c.vocab);
     p_lookup_.fill(0.5);
     p_mtp_.fill(0.5);
     if (uses_mtp()) {
@@ -104,7 +105,7 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
         pend_ = Tensor({kPendingRows, c.hidden});
         mtp_out_ = Tensor({kPendingRows, c.hidden});
         chain_ = Tensor({2, c.hidden});
-        mtp_head_ = Tensor({1, c.vocab});
+        mtp_head_ = Tensor({c.vocab + 1});
         verify_h_ = Tensor({max_draft + 1, c.hidden});
         mark_row_ = Tensor({1, c.hidden});
     }
@@ -123,9 +124,9 @@ void SpeculativeDecoder::observe(DepthP& p, std::int64_t accepted, bool rejected
     }
 }
 
-std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap, const DepthP& p,
-                                          double draft_ms) const {
-    if (length_ == DraftLength::Fixed) return cap;
+SpeculativeDecoder::Choice SpeculativeDecoder::choose_k(std::int64_t cap, const DepthP& p,
+                                                        double draft_ms) const {
+    if (length_ == DraftLength::Fixed) return {cap, 0.0};
     const double d = step_ms_ > 0 ? step_ms_ : 1.0;
     const double s = (slope_ms_ > 0 ? slope_ms_ : 0.3 * d) + draft_ms;
     std::int64_t best_k = 0;
@@ -142,7 +143,7 @@ std::int64_t SpeculativeDecoder::choose_k(std::int64_t cap, const DepthP& p,
             best_k = k;
         }
     }
-    return best_k;
+    return {best_k, best};
 }
 
 void SpeculativeDecoder::reset() {
@@ -243,7 +244,8 @@ void SpeculativeDecoder::flush_pending() {
 // Up to k tokens after g, the token context_ ends with (the state has absorbed all before it).
 // Returns the time spent guessing, after the catch-up: what drafting adds to a step. The
 // catch-up is owed for every token whether or not it's drafted, so it's no cost of drafting.
-double SpeculativeDecoder::draft_mtp(std::int64_t k, std::vector<std::int32_t>& out) {
+double SpeculativeDecoder::draft_mtp(std::int64_t k, std::int32_t eos,
+                                     std::vector<std::int32_t>& out) {
     out.clear();
     const std::int64_t n = pend_n_;
     BIBBITY_CHECK(n >= 1 && mtp_kv_.len + n == state_.pos,
@@ -258,10 +260,11 @@ double SpeculativeDecoder::draft_mtp(std::int64_t k, std::vector<std::int32_t>& 
     const auto t_guess = Clock::now();
     ConstTensorView y = mtp_out_.view().slice(n - 1, n);
     for (std::int64_t i = 0; i < k; ++i) {
-        ops::linear(y, w_.embed, mtp_head_.view());
-        const std::int32_t d = argmax(mtp_head_.view());
+        const std::int32_t extra = eos >= draft_vocab_ ? eos : -1;
+        const std::int32_t d =
+            mtp_draft_token(w_, y.row(0), draft_vocab_, extra, mtp_head_.view());
         out.push_back(d);
-        if (i + 1 == k) break;
+        if (i + 1 == k || d == eos) break;  // nothing follows the end of the reply
         // Chain: the block's own output stands in for the main model's hidden state.
         const TensorView next = chain_.view().slice(i % 2, i % 2 + 1);
         const std::int32_t one[] = {d};
@@ -322,28 +325,35 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
         if (on_token) on_token(g);
         if (g == eos || static_cast<std::int64_t>(out.size()) == max_new) break;
 
-        // Pick a draft: prompt lookup if it's on and finds something worth checking, else the
-        // MTP block if it's on. Whatever lookup would have guessed is kept as a shadow.
+        // Pick a draft. Prompt lookup's first guess, if it has one, is kept as a shadow either
+        // way. With both drafters, adaptive length takes whichever the cost model rates higher;
+        // fixed length takes lookup when it finds a match.
         const std::int64_t budget = max_new - static_cast<std::int64_t>(out.size());
         const std::int64_t cap = std::min(max_draft_, budget);
         draft_.clear();
         bool from_mtp = false;
         std::int32_t lookup_guess = -1;
+        Choice lookup;
         if (drafter_ != Drafter::Mtp) {
-            const std::int64_t k = choose_k(cap, p_lookup_, 0.0);
-            draft_prompt_lookup(context_, std::max<std::int64_t>(k, 1), draft_);
+            lookup = choose_k(cap, p_lookup_, 0.0);
+            draft_prompt_lookup(context_, std::max<std::int64_t>(lookup.k, 1), draft_);
             if (!draft_.empty()) lookup_guess = draft_[0];
-            if (k == 0) draft_.clear();
+            if (lookup.k == 0) draft_.clear();
         }
-        if (draft_.empty() && uses_mtp()) {
-            std::int64_t k = choose_k(cap, p_mtp_, mtp_ms_);
-            if (k == 0 && ++since_probe_ >= kProbeEvery) k = 1;
-            if (k > 0) {
+        if (uses_mtp()) {
+            Choice mtp = choose_k(cap, p_mtp_, mtp_ms_);
+            const bool lookup_wins =
+                !draft_.empty() && (length_ == DraftLength::Fixed || lookup.rate >= mtp.rate);
+            if (!lookup_wins) {
+                draft_.clear();
+                if (mtp.k == 0 && ++since_probe_ >= kProbeEvery) mtp.k = 1;
+            }
+            if (!lookup_wins && mtp.k > 0) {
                 since_probe_ = 0;
                 const auto t0 = Clock::now();
-                const double guess_ms = draft_mtp(k, draft_);
+                const double guess_ms = draft_mtp(mtp.k, eos, draft_);
                 stats_.draft_ms += ms_since(t0);
-                ema(mtp_ms_, guess_ms / static_cast<double>(k), kAlphaCost);
+                ema(mtp_ms_, guess_ms / static_cast<double>(mtp.k), kAlphaCost);
                 from_mtp = true;
             }
         }

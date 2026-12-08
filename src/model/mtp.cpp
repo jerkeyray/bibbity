@@ -82,4 +82,31 @@ void mtp_forward(const ModelWeights& w, const ModelConfig& c, ConstTensorView hi
     }
 }
 
+std::int32_t mtp_draft_token(const ModelWeights& w, ConstTensorView y, std::int64_t vocab_n,
+                             std::int32_t extra, TensorView scratch) {
+    const std::int64_t V = w.embed.rows();
+    const std::int64_t H = w.embed.cols();
+    BIBBITY_CHECK(vocab_n >= 1 && vocab_n <= V, "mtp_draft_token: vocab_n out of range");
+    BIBBITY_CHECK(extra < 0 || (extra >= vocab_n && extra < V),
+                  "mtp_draft_token: extra must be outside [0, vocab_n)");
+    BIBBITY_CHECK(scratch.rank() == 1 && scratch.shape(0) > vocab_n,
+                  "mtp_draft_token: scratch needs vocab_n + 1 floats");
+    // logits[0, vocab_n), then the extra id's logit at index vocab_n.
+    const auto rows = [&](std::int64_t first, std::int64_t n, TensorView out) {
+        if (w.embed.format() == WeightFormat::BF16) {
+            ops::matvec_bf16({w.embed.bf16().data + first * H, n, H}, y, out);
+        } else {
+            ops::matvec_fast(w.embed.f32().slice(first, first + n), y, out);
+        }
+    };
+    rows(0, vocab_n, scratch.slice(0, vocab_n));
+    auto best = static_cast<std::int32_t>(argmax(scratch.slice(0, vocab_n)));
+    if (extra >= 0) {
+        rows(extra, 1, scratch.slice(vocab_n, vocab_n + 1));
+        // Strictly greater: on a tie the full argmax would pick the lower id too.
+        if (scratch.data()[vocab_n] > scratch.data()[best]) best = extra;
+    }
+    return best;
+}
+
 }  // namespace bibbity

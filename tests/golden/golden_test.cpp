@@ -912,17 +912,32 @@ TEST(E2E, MtpGuessesMatchGreedy) {
                 std::span<const std::int32_t>(seq.data() + 1, static_cast<std::size_t>(N)), cache,
                 ws, out.view());
     int hits = 0;
+    int cut_hits = 0;
     int total = 0;
     Tensor row({1, c.vocab});
+    Tensor scratch({c.vocab + 1});
+    constexpr std::int64_t kCut = 32768;
     for (std::int64_t i = L - 2; i + 2 < T; ++i) {  // targets inside the reply
         ops::linear(out.view().slice(i, i + 1), m->w.embed, row.view());
-        hits += argmax(row.view()) == seq[static_cast<std::size_t>(i + 2)] ? 1 : 0;
+        const std::int32_t full = argmax(row.view());
+        const std::int32_t want = seq[static_cast<std::size_t>(i + 2)];
+        hits += full == want ? 1 : 0;
+        // The draft head: over every id it must be the full argmax; cut to the first 32K ids
+        // plus end-of-turn it must agree whenever the full argmax is one of those.
+        const ConstTensorView y = out.view().row(i);
+        ASSERT_EQ(mtp_draft_token(m->w, y, c.vocab, -1, scratch.view()), full);
+        const std::int32_t cut = mtp_draft_token(m->w, y, kCut, kImEnd, scratch.view());
+        ASSERT_TRUE(cut < kCut || cut == kImEnd);
+        if (full < kCut || full == kImEnd) ASSERT_EQ(cut, full);
+        cut_hits += cut == want ? 1 : 0;
         ++total;
     }
     const double rate = static_cast<double>(hits) / total;
-    std::printf("[mtp] code reply: %d of %d guesses equal the greedy token (%.1f%%)\n", hits,
-                total, 100 * rate);
+    std::printf("[mtp] code reply: %d of %d guesses equal the greedy token (%.1f%%); %d with the "
+                "draft head cut to 32K ids\n",
+                hits, total, 100 * rate, cut_hits);
     EXPECT_GE(rate, 0.5) << "the MTP block should guess most greedy tokens";
+    EXPECT_GE(cut_hits, hits * 3 / 4) << "the 32K draft head should keep most hits";
 }
 
 TEST(Layers, ShortChat) {

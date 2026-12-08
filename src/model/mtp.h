@@ -15,6 +15,13 @@
 // token ~72% of the time; without the cache, ~55% (tools/mtp_study.py).
 //
 // A draft chains by feeding y back as the hidden and the drafted token as the next input.
+//
+// The draft's output layer can be cut down to the first N token ids. The tied embedding is
+// [vocab, hidden], so its first N rows are one contiguous block: no copy, no id map, and N/vocab
+// of the 508 MB (bf16) read per draft token. Byte-level BPE numbers merges in the order it
+// learned them, most frequent first, so the low ids are the common tokens: with N = 32K the
+// greedy token is among them ~92% of the time on chat replies. Ids outside the cut that a reply
+// can't do without (the end-of-turn token) are scored on their own.
 
 #include <cstdint>
 #include <span>
@@ -35,5 +42,11 @@ namespace bibbity {
 void mtp_forward(const ModelWeights& w, const ModelConfig& c, ConstTensorView hidden,
                  std::span<const std::int32_t> next, KVCache& cache, Workspace& ws,
                  TensorView out);
+
+// The draft token for one MTP output row y [hidden]: the argmax of embed · y over ids
+// [0, vocab_n) and `extra` (an id >= vocab_n, or -1 for none). vocab_n = vocab gives exactly
+// argmax(logits). scratch: [>= vocab_n + 1] floats.
+std::int32_t mtp_draft_token(const ModelWeights& w, ConstTensorView y, std::int64_t vocab_n,
+                             std::int32_t extra, TensorView scratch);
 
 }  // namespace bibbity
