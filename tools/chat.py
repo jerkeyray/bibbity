@@ -54,8 +54,10 @@ def header_end(ids: list[int], header: list[int]) -> int:
 
 
 class Worker:
-    def __init__(self, binary: Path, model_dir: Path, ctx: int, sample: bool, seed: int, drafter: str):
-        cmd = [str(binary), "chat-worker", str(model_dir), "--ctx", str(ctx), "--drafter", drafter]
+    def __init__(self, binary: Path, model_dir: Path, ctx: int, sample: bool, seed: int, drafter: str | None):
+        cmd = [str(binary), "chat-worker", str(model_dir), "--ctx", str(ctx)]
+        if drafter:
+            cmd += ["--drafter", drafter]
         if sample:
             cmd += ["--sample", "--seed", str(seed)]
         self.proc = subprocess.Popen(
@@ -194,8 +196,8 @@ def main() -> None:
     ap.add_argument(
         "--drafter",
         choices=["lookup", "mtp", "both"],
-        default="lookup",
-        help="where greedy replies get their speculative drafts",
+        help="where greedy replies get their speculative drafts (default: both, if the "
+        "checkpoint has an MTP block)",
     )
     ap.add_argument("--system", help="system prompt")
     args = ap.parse_args()

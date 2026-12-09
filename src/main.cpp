@@ -12,7 +12,7 @@
 //   bibbity prefix-bench <model_dir> <ids_file>        prefix-cache checkpoint policies
 //   bibbity prefix-evict <model_dir> <ids_file>        eviction rules x budgets (simulated)
 //   bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  drift from bf16/ragged checkpoints
-//   bibbity spec-bench <model_dir> <ids_file> [n]      speculative decoding vs greedy
+//   bibbity spec-bench <model_dir> <ids_file> [n] [reps]  speculative decoding vs greedy
 //   bibbity chat-worker <model_dir> [--ctx N] [--sample] [--seed S] [--drafter lookup|mtp|both]
 //                                                      engine side of tools/chat.py (line protocol)
 //
@@ -410,7 +410,8 @@ int cmd_lossy_ckpt(const std::string& dir, const std::string& calib_path,
     return 0;
 }
 
-int cmd_spec_bench(const std::string& dir, const std::string& ids_path, std::int64_t n) {
+int cmd_spec_bench(const std::string& dir, const std::string& ids_path, std::int64_t n,
+                   int reps) {
     const std::vector<std::int32_t> prompt = read_ids(ids_path);
     if (prompt.empty()) {
         std::fprintf(stderr, "error: no token ids in %s\n", ids_path.c_str());
@@ -418,7 +419,7 @@ int cmd_spec_bench(const std::string& dir, const std::string& ids_path, std::int
     }
     const std::unique_ptr<Loaded> m = load_model(dir, true);
     if (!m) return 1;
-    run_spec_bench(m->w, m->cfg, prompt, n);
+    run_spec_bench(m->w, m->cfg, prompt, n, reps);
     return 0;
 }
 
@@ -432,16 +433,17 @@ int cmd_spec_bench(const std::string& dir, const std::string& ids_path, std::int
 //   -> RESET   <- OK          forget the conversation
 //   -> QUIT
 int cmd_chat_worker(const std::string& dir, std::int64_t ctx, bool sample, std::uint64_t seed,
-                    Drafter drafter) {
+                    std::optional<Drafter> drafter) {
     const std::unique_ptr<Loaded> m = load_model(dir, true);
     if (!m) return 1;
     std::optional<SamplingParams> sampling;
     if (sample) sampling = qwen_recommended(seed);
-    if (drafter != Drafter::PromptLookup && !m->w.mtp) {
+    if (!drafter) drafter = m->w.mtp ? Drafter::Both : Drafter::PromptLookup;
+    if (*drafter != Drafter::PromptLookup && !m->w.mtp) {
         std::printf("ERR this checkpoint has no MTP block\n");
         return 1;
     }
-    ChatSession session(m->w, m->cfg, ctx, sampling, drafter);
+    ChatSession session(m->w, m->cfg, ctx, sampling, *drafter);
     std::printf("READY %lld %lld\n", static_cast<long long>(m->cfg.vocab),
                 static_cast<long long>(ctx));
     std::fflush(stdout);
@@ -513,7 +515,7 @@ int usage() {
                  "  bibbity prefix-bench <model_dir> <ids_file>  (ids: >= 2,600 tokens of text)\n"
                  "  bibbity prefix-evict <model_dir> <ids_file>  (ids: >= 3,900; simulated)\n"
                  "  bibbity lossy-ckpt <model_dir> <calib_ids> <eval_ids>  (eval: >= 3,232 ids)\n"
-                 "  bibbity spec-bench <model_dir> <ids_file> [n]  (default 128 new tokens)\n"
+                 "  bibbity spec-bench <model_dir> <ids_file> [n] [reps]  (default 128, 3)\n"
                  "  bibbity chat-worker <model_dir> [--ctx N] [--sample] [--seed S]\n"
                  "                      [--drafter lookup|mtp|both]\n"
                  "      (the engine side of tools/chat.py)\n");
@@ -573,7 +575,7 @@ int main(int argc, char** argv) {
         std::int64_t ctx = 8192;
         bool sample = false;
         std::uint64_t seed = 1;
-        Drafter drafter = Drafter::PromptLookup;
+        std::optional<Drafter> drafter;  // default: both if the checkpoint has an MTP block
         for (int i = 3; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--ctx" && i + 1 < argc) {
@@ -601,7 +603,8 @@ int main(int argc, char** argv) {
         return cmd_chat_worker(dir, ctx, sample, seed, drafter);
     }
     if (cmd == "spec-bench" && argc >= 4) {
-        return cmd_spec_bench(dir, argv[3], argc >= 5 ? std::atoll(argv[4]) : 128);
+        return cmd_spec_bench(dir, argv[3], argc >= 5 ? std::atoll(argv[4]) : 128,
+                              argc >= 6 ? std::atoi(argv[5]) : 3);
     }
     if (cmd == "lossy-ckpt" && argc >= 5) {
         return cmd_lossy_ckpt(dir, argv[3], argv[4]);
