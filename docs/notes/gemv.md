@@ -13,4 +13,4 @@
 - **Dynamic tasks for mixed cores:** rows are cut into ~4 tasks per thread and claimed from a shared counter, so P cores take more than E cores. A static even split would wait on the slowest E core.
 - **Pool wake-up cost decides the design:** a condvar wake is 10-50 us, a mid-size GEMV is ~100 us. Workers spin for 2 ms after a job, so within a token a job starts in under a microsecond; they sleep only when idle.
 - **Two pool bugs found by tests:** std::atomic::wait never woke with clang 21's libc++ headers on the system library (destructor hung in join), so sleeping uses a condvar. And workers that read their starting generation after a job was already published skipped it; only a test whose tasks block until two have started could see that.
-- **Decode 3.1 → 24.9 tok/s** (30.8 at short context): 93 GB/s of weights per token, 72% of all-core. Now the naive attention is the long-context bottleneck: 56% of a decode step at 8K.
+- **Decode 3.1 → 24.9 tok/s** (30.8 at short context): 93 GB/s of weights per token, 72% of all-core. At this point the naive attention was the long-context bottleneck: 56% of a decode step at 8K.

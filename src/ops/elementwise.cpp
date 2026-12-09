@@ -33,7 +33,7 @@ void check_binary(ConstTensorView a, ConstTensorView b, TensorView out) {
 // Sigmoid without overflow. The textbook 1 / (1 + exp(-x)) computes exp(-x), which
 // overflows to inf for x below about -88 in float32. Strict IEEE math still gets the right
 // answer (1 / inf = 0), but it leans on inf: the mirrored form exp(x) / (1 + exp(x)) gives
-// inf / inf = NaN for large x, and fast-math builds (later, for speed) may assume inf never
+// inf / inf = NaN for large x, and a fast-math build would assume inf never
 // happens. Picking the branch by sign means exp() only ever sees a value <= 0, so it
 // returns something in (0, 1] and nothing overflows.
 //

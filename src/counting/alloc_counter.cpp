@@ -21,7 +21,7 @@
 
 namespace {
 
-// Atomic so threads allocating at the same time (thread pool, later) don't lose counts.
+// Atomic so threads allocating at the same time (the thread pool's workers) don't lose counts.
 // Relaxed: only the totals matter, not their order relative to other memory.
 std::atomic<std::int64_t> g_allocs{0};
 std::atomic<std::int64_t> g_frees{0};

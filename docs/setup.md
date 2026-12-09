@@ -96,6 +96,9 @@ The prompt is a token-id file as for `generate`. Prompt lookup helps when the an
 
 - `tools/reference.py`: the whole text model in NumPy, checked against the golden dumps
 - `tools/golden_dump.py`: Hugging Face fp32 forward pass on CPU, saving every intermediate
+- `tools/tokenize_prompt.py`: text to token ids with the chat template, and `--decode` back
+- `tools/chat.py`, `tools/chat_render.py`: the terminal chat front end and its streamed markdown
+- `tools/mtp_study.py`: how well the MTP block drafts, teacher-forced in NumPy
 - `tools/make_op_fixtures.py`: regenerates `tests/unit/op_fixtures.h`
 - `tools/precision_study.py`, `tools/inspect_weights.py`: precision and weight inspection
 

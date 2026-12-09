@@ -5,8 +5,8 @@
 //     whatever the context length.
 //   - Attention layers: a paged KV cache. Positions live in fixed-size blocks; a block
 //     table maps logical block i (positions i*B .. i*B+B-1) to a physical block. The table
-//     is the identity today; it's there so sequences can later share blocks without
-//     changing how attention reads the cache.
+//     is always the identity (the prefix cache copies KV rather than sharing blocks); the
+//     indirection would let sequences share blocks without changing how attention reads.
 //
 // Sized from a runtime max context, never the model's 262K.
 
