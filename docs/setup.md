@@ -48,7 +48,7 @@ Greedy by default. `--recommended` is Qwen3.5's text setting (temperature 1.0, t
 ```bash
 uv run --project tools python tools/chat.py models/Qwen3.5-0.8B
 uv run --project tools python tools/chat.py models/Qwen3.5-0.8B --sample --system "Be brief."
-uv run --project tools python tools/chat.py models/Qwen3.5-0.8B --drafter both   # drafts from prompt lookup, else the MTP block
+uv run --project tools python tools/chat.py models/Qwen3.5-0.8B --drafter lookup  # drafts: lookup, mtp, or both (default)
 ```
 
 Greedy by default, with speculative decoding; `--sample` uses Qwen's recommended sampling. `--ctx` caps the conversation length (default 8192 tokens), `--max-new` the reply length. In the chat: `/reset`, `/system <text>`, `/stats`, `/quit`. After each reply a line shows the speed and how many conversation tokens were reused from earlier turns vs computed.
@@ -79,7 +79,7 @@ They take a file of token ids (one per line), e.g. `golden/long_4k/tokens.npy` w
 ## Speculative decoding
 
 ```bash
-./build/release/bibbity spec-bench models/Qwen3.5-0.8B /tmp/ids.txt 128   # greedy vs prompt-lookup / MTP drafts, both rollbacks
+./build/release/bibbity spec-bench models/Qwen3.5-0.8B /tmp/ids.txt 128 3 # greedy vs lookup / MTP drafts, 3 paired runs
 ```
 
 The prompt is a token-id file as for `generate`. Prompt lookup helps when the answer repeats the prompt (editing, quoting, code changes).

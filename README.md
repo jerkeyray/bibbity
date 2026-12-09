@@ -22,7 +22,7 @@ bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML f
 - sampling (temperature, top-k, top-p, presence penalty) with a portable seeded RNG
 - zero heap allocations per decode step
 - a prefix cache for the hybrid model: a radix tree of KV plus DeltaNet state checkpoints, with eviction
-- speculative decoding (prompt-lookup drafts) that rolls the DeltaNet state back exactly; output identical to greedy
+- speculative decoding (drafts from prompt lookup and the checkpoint's MTP block) that rolls the DeltaNet state back exactly; output identical to greedy
 - a terminal chat that keeps the conversation's state between turns and streams replies
 
 Every fast kernel is tested against a naive one, and the model layer by layer against Hugging Face.
@@ -37,7 +37,12 @@ A transformer can reuse a cached prefix from any position. A hybrid can only res
 
 ## Speculative decoding with state rollback
 
-A DeltaNet layer can't un-see a rejected draft token. Restoring a snapshot and replaying only the delta rule for the kept tokens rolls it back exactly in ~1.5 ms, 15–20× cheaper than recomputing them. Choosing the draft length from a running cost model keeps it from ever losing to greedy: 2.7× faster on an edit-style prompt, 1.1× on prompts where guesses rarely land, output identical to greedy ([notes](docs/notes/speculative-decoding.md)).
+A DeltaNet layer can't un-see a rejected draft token. Restoring a snapshot and replaying only the delta rule for the kept tokens rolls it back exactly in ~1.5 ms, 15–20× cheaper than recomputing them. Findings so far, output identical to greedy throughout ([notes](docs/notes/speculative-decoding.md)):
+
+- prompt lookup alone only pays when the reply repeats the prompt: 2.1–2.4× on an edit, ~1× on ordinary chat
+- the checkpoint's MTP block guesses the next token right 55–70% of the time on any text, but drafting with the full 508 MB output layer eats most of the gain (1.2×)
+- scoring only the first 32K token ids makes a draft 4× cheaper for a few points of accuracy: 1.3–1.4× on chat, code and long-document questions
+- choosing between the two drafters with a cost model: 1.28–1.44× on every prompt tried, 2.2× on the edit
 
 ## Build
 
