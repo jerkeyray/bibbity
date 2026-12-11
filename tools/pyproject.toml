@@ -9,6 +9,7 @@ dependencies = [
   "safetensors>=0.4",
   "numpy>=2.0",
   "huggingface_hub[cli]>=0.30",
+  "matplotlib>=3.9",
 ]
 
 [tool.uv]

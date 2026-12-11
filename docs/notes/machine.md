@@ -1,5 +1,10 @@
 # Measuring the machine
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/bandwidth-threads-dark.svg">
+  <img alt="Read bandwidth against thread count: 69, 82, 82, 119, 129 GB/s" src="../images/bandwidth-threads-light.svg">
+</picture>
+
 - **Dead code:** `-O3` deletes work whose result is unused. `benchmark::DoNotOptimize(x)` keeps it.
 - **First touch:** the first write to each page faults. Touch buffers during setup, outside the timed loop.
 - **`leaks` vs ASan:** `leaks` finds heap memory nothing points to anymore. ASan catches bad accesses (out of bounds, use after free) when they happen.

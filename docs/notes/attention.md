@@ -1,5 +1,10 @@
 # Attention at long context
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/decode-vs-context-dark.svg">
+  <img alt="Decode tok/s against context length before and after the attention rewrite" src="../images/decode-vs-context-light.svg">
+</picture>
+
 - **The simple version did 8 passes over the cache:** for every query head it computed a full row of scores, softmaxed it, then walked the values again. But 4 query heads share each key/value head, so each cached row was read 4 times more than needed, and the scores for a long context were written out and read back.
 - **Read each key and value once per group:** the 4 query heads of a KV head are scored against a key while it's in L1, and their weighted values accumulate from the same value load. 4x less traffic through the cache.
 - **Online softmax in fixed blocks:** a block of 256 positions computes its own max m, sum l = Σ exp(s - m) and weighted values acc, from scratch. Blocks merge left to right by rescaling to the larger max: m = max(m1, m2), l = l1·e^(m1-m) + l2·e^(m2-m), same for acc. The output is acc / l. No score row is stored, and the result is exact softmax, just summed in a different order.

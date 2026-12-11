@@ -9,6 +9,6 @@
   - Cold, after `sudo purge`, 639–709 ms (2 runs) vs 1306 ms: without the hint, each 16 KiB page is its own disk read while the loop waits (92K major faults, ~1.2 GB/s). With it, the kernel reads ahead in big batches (~4 GB/s), and the conversion then runs at warm speed.
   - Advising only the text tensors' byte ranges would get the cold win without the warm cost.
 - **Result<T> for the outside world, BIBBITY_CHECK for bugs.** A bad file returns an error naming the tensor and both shapes; a wrong shape inside the engine aborts.
-- **Attention one head at a time** keeps only one [T, T] score matrix alive (64 MB at 4K tokens instead of 512 MB).
+- **Attention one head at a time** keeps only one [T, T] score matrix alive (64 MB at 4K tokens instead of 512 MB). The current kernel stores no score matrix at all: it uses an online softmax over fixed blocks, see [attention](attention.md).
 - **q_proj is [q | gate] per head,** not all q then all gate. The layer test would catch the wrong split immediately.
 - **Golden tests skip without the model,** so a clean clone stays green. `scripts/check_all.sh` makes a skip a failure, so it can't hide locally.

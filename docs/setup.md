@@ -101,6 +101,7 @@ The prompt is a token-id file as for `generate`. Prompt lookup helps when the an
 - `tools/mtp_study.py`: how well the MTP block drafts, teacher-forced in NumPy
 - `tools/make_op_fixtures.py`: regenerates `tests/unit/op_fixtures.h`
 - `tools/precision_study.py`, `tools/inspect_weights.py`: precision and weight inspection
+- `tools/plots.py`: redraws the charts in `docs/images/` (light and dark) from the measured numbers it lists
 
 ## Toolchain updates
 
