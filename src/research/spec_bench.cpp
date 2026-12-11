@@ -46,7 +46,7 @@ Greedy run_greedy(const ModelWeights& w, const ModelConfig& c,
     ModelState st = make_state(c, ctx);
     Workspace ws = make_workspace(c, kDefaultChunk, ctx);
     Tensor logits({c.vocab});
-    forward(w, c, prompt, st, ws, logits.view());
+    prefill(w, c, prompt, st, ws, logits.view());
     Greedy g;
     const auto t0 = Clock::now();
     while (static_cast<std::int64_t>(g.tokens.size()) < max_new) {

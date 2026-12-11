@@ -52,7 +52,7 @@ PrefillStats prefill_with_cache(const ModelWeights& w, const ModelConfig& c, Pre
     for (const PrefillPiece& piece : plan_prefill(n, hit, policy, cache != nullptr)) {
         const auto ids = tokens.subspan(static_cast<std::size_t>(pos),
                                         static_cast<std::size_t>(piece.end - pos));
-        forward(w, c, ids, state, ws, logits);
+        prefill(w, c, ids, state, ws, logits);
         pos = piece.end;
         if (piece.save) ckpts.push_back(save_checkpoint(state));
     }

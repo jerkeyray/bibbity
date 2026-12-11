@@ -41,6 +41,36 @@ void sgemm_rows(ConstTensorView x, const float* wb, std::int64_t rows, TensorVie
                 x.data(), k, wb, k, 0.0f, out.data() + r0, n);
 }
 
+template <typename WeightBlock>
+void gemm_row_blocks(ConstTensorView x, TensorView out, WeightBlock weight_block) {
+    const std::int64_t k = x.shape(1);
+    const std::int64_t n = out.shape(1);
+    const std::int64_t block = gemm_block_rows(k);
+    const auto multiply = [&](ConstTensorView input, TensorView output) {
+        for (std::int64_t r0 = 0; r0 < n; r0 += block) {
+            const std::int64_t rows = std::min(block, n - r0);
+            sgemm_rows(input, weight_block(r0, rows), rows, output, r0);
+        }
+    };
+    if (x.shape(0) > 1) {
+        multiply(x, out);
+        return;
+    }
+
+    // Accelerate reduces a single row in a different order. For the model's projection
+    // sizes, a zero second row selects the same arithmetic as larger chunks.
+    static thread_local std::vector<float> scratch;
+    const auto need = static_cast<std::size_t>(2 * (k + n));
+    if (scratch.size() < need) scratch.resize(need);
+    float* const input = scratch.data();
+    float* const output = input + 2 * k;
+    std::copy_n(x.data(), k, input);
+    std::fill_n(input + k, k, 0.0f);
+    multiply(ConstTensorView(input, 2, Dims{2, k}, Dims{k, 1}),
+             TensorView(output, 2, Dims{2, n}, Dims{n, 1}));
+    std::copy_n(output, n, out.data());
+}
+
 }  // namespace
 
 void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out) {
@@ -68,19 +98,14 @@ void matmul_fast(ConstTensorView x, ConstTensorView w, TensorView out) {
     // Same blocks of w's rows as matmul_bf16, so both make identical sgemm calls and give
     // identical results. Accelerate's summation order depends on N: a 3-row last block sums
     // differently from the same rows inside a bigger call.
-    const std::int64_t block = gemm_block_rows(k);
-    for (std::int64_t r0 = 0; r0 < n; r0 += block) {
-        const std::int64_t rows = std::min(block, n - r0);
-        sgemm_rows(x, w.data() + r0 * k, rows, out, r0);
-    }
+    gemm_row_blocks(x, out, [&](std::int64_t r0, std::int64_t) { return w.data() + r0 * k; });
 }
 
 // bf16 weights: CBLAS has no bf16 GEMM, so widen w to fp32 a block of rows at a time into a
 // scratch buffer that stays in L2, and run sgemm on each block: the same calls matmul_fast
 // makes, on the same (exactly widened) numbers, so the results are bit-identical.
 //
-// The scratch is a function-local buffer that grows once; prefill (the only caller with
-// T > 1) runs on one thread. Decode never comes here, so its zero-allocation rule holds.
+// Each thread reuses its widening buffer across calls. Decode stays on the bf16 GEMV.
 void matmul_bf16(ConstTensorView x, Bf16Matrix w, TensorView out) {
     BIBBITY_CHECK(x.rank() == 2 && out.rank() == 2, "matmul_bf16: x [M, K], out [M, N]");
     BIBBITY_CHECK(x.is_contiguous() && out.is_contiguous(), "matmul_bf16 needs contiguous views");
@@ -100,18 +125,17 @@ void matmul_bf16(ConstTensorView x, Bf16Matrix w, TensorView out) {
     }
 
     const std::int64_t block = gemm_block_rows(k);
-    static std::vector<float> scratch;
+    static thread_local std::vector<float> scratch;
     const auto need = static_cast<std::size_t>(std::min(block, n) * k);
     if (scratch.size() < need) scratch.resize(need);
 
-    for (std::int64_t r0 = 0; r0 < n; r0 += block) {
-        const std::int64_t rows = std::min(block, n - r0);
+    gemm_row_blocks(x, out, [&](std::int64_t r0, std::int64_t rows) {
         const std::uint16_t* src = w.data + r0 * k;
         for (std::int64_t i = 0; i < rows * k; ++i) {
             scratch[static_cast<std::size_t>(i)] = bf16_to_float(src[i]);
         }
-        sgemm_rows(x, scratch.data(), rows, out, r0);
-    }
+        return scratch.data();
+    });
 }
 
 }  // namespace bibbity::ops

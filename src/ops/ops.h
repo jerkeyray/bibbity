@@ -82,27 +82,29 @@ void matmul_small_bf16(ConstTensorView x, Bf16Matrix w, TensorView out);
 // Most tokens linear() sends to matmul_small while a SmallBatchScope is alive.
 inline constexpr std::int64_t kSmallBatchMax = 8;
 
-// While one is alive on a thread, linear() sends 2..kSmallBatchMax tokens to matmul_small
-// instead of the GEMM, so a short chunk computes each token exactly as a decode step would.
-// Off by default: prefill keeps the GEMM (and its chunk-size-independent results).
-class SmallBatchScope {
+// Override linear's shape-based dispatch for the current thread. Prefill uses GEMM
+// even for one token. Small batch uses decode arithmetic for up to kSmallBatchMax tokens.
+class LinearScope {
   public:
-    SmallBatchScope();
-    ~SmallBatchScope();
-    SmallBatchScope(const SmallBatchScope&) = delete;
-    SmallBatchScope& operator=(const SmallBatchScope&) = delete;
+    enum class Mode { ByShape, Prefill, SmallBatch };
+
+    explicit LinearScope(Mode mode);
+    ~LinearScope();
+    LinearScope(const LinearScope&) = delete;
+    LinearScope& operator=(const LinearScope&) = delete;
 
   private:
-    bool prev_;
+    Mode prev_;
 };
 
-// out = x wᵀ for x [T, K], dispatched by shape: T == 1 (decode) → matvec_fast, T > 1
-// (prefill) → matmul_fast. Every linear layer goes through here. The two sum in different
-// orders, so one token through matvec_fast and the same token inside a prefill don't give
-// bit-identical results. (Prefills split into different chunk sizes still do, as long as
-// matmul_fast's per-row order doesn't depend on M: true for Accelerate.)
+class SmallBatchScope {
+    LinearScope scope_{LinearScope::Mode::SmallBatch};
+};
+
+// out = x wᵀ for x [T, K]. By default one row uses GEMV and multiple rows use GEMM.
+// GEMV and GEMM sum in different orders.
 void linear(ConstTensorView x, ConstTensorView w, TensorView out);
-// The same for a Weight in either format: dispatches on format and T.
+// The same for a Weight in either format.
 void linear(ConstTensorView x, const Weight& w, TensorView out);
 
 // ---- Model-specific ----

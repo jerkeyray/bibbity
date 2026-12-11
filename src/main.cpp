@@ -221,7 +221,7 @@ int cmd_generate(const std::string& dir, const std::string& ids_path, std::int64
     Tensor logits({c.vocab});
     Sampler sampler(c.vocab, sp);
     const auto t0 = Clock::now();
-    forward(m->w, c, prompt, state, ws, logits.view());
+    prefill(m->w, c, prompt, state, ws, logits.view());
     const double prefill_ms = ms_since(t0);
 
     std::vector<std::int32_t> out;

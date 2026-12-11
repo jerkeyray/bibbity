@@ -76,7 +76,7 @@ HeadHorizons measure_horizons(const ModelWeights& w, const ModelConfig& c,
     Workspace ws = make_workspace(c, T, T);  // one chunk: the observer sees the whole prompt
     Tensor logits({c.vocab});
     Tensor a({T, H});
-    forward(w, c, tokens, st, ws, logits.view(), [&](std::string_view name, ConstTensorView x) {
+    prefill(w, c, tokens, st, ws, logits.view(), [&](std::string_view name, ConstTensorView x) {
         // "layer_07.mixer_in": the normed input to layer 7's mixer.
         constexpr std::string_view kPre = "layer_";
         constexpr std::string_view kPost = ".mixer_in";
@@ -305,7 +305,7 @@ void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
     // Continue `st` with tokens [p, p + d), then greedy-decode kGreedy tokens.
     auto continue_from = [&](ModelState& st, std::int64_t p, std::int64_t d, Tensor& out_logits,
                              std::vector<std::int32_t>& greedy) {
-        forward(w, c, eval.subspan(static_cast<std::size_t>(p), static_cast<std::size_t>(d)), st,
+        prefill(w, c, eval.subspan(static_cast<std::size_t>(p), static_cast<std::size_t>(d)), st,
                 ws, out_logits.view());
         std::copy_n(out_logits.data(), c.vocab, logits.data());
         greedy.clear();
@@ -320,7 +320,7 @@ void run_lossy_checkpoint_sweep(const ModelWeights& w, const ModelConfig& c,
     for (const std::int64_t p : positions) {
         ModelState base = make_state(c, max_ctx);
         enable_recurrence_log(base, log_tokens);
-        forward(w, c, eval.first(static_cast<std::size_t>(p)), base, ws, logits.view());
+        prefill(w, c, eval.first(static_cast<std::size_t>(p)), base, ws, logits.view());
         for (std::size_t di = 0; di < kD; ++di) {
             const std::int64_t d = continues[di];
             {

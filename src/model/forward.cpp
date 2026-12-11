@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <optional>
 #include <string>
 
 #include "layers/layers.h"
@@ -106,10 +107,10 @@ Workspace make_workspace(const ModelConfig& c, std::int64_t max_chunk, std::int6
 
 namespace {
 
-// forward() and forward_hidden(): `hidden`, if non-empty, gets every token's final-norm row.
+// `hidden`, if non-empty, gets every token's final-norm row.
 void forward_impl(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
                   ModelState& state, Workspace& ws, TensorView logits, TensorView hidden,
-                  const Observer& observe) {
+                  const Observer& observe, bool is_prefill) {
     const auto T = static_cast<std::int64_t>(ids.size());
     BIBBITY_CHECK(T > 0, "forward: no tokens");
     BIBBITY_CHECK(logits.rank() == 1 && logits.shape(0) == c.vocab,
@@ -124,6 +125,8 @@ void forward_impl(const ModelWeights& w, const ModelConfig& c, std::span<const s
         BIBBITY_CHECK(hidden.rank() == 2 && hidden.shape(0) == T && hidden.shape(1) == c.hidden,
                       "forward: hidden must be [T, hidden]");
     }
+    std::optional<ops::LinearScope> prefill_scope;
+    if (is_prefill) prefill_scope.emplace(ops::LinearScope::Mode::Prefill);
     for (std::int64_t start = 0; start < T; start += ws.max_chunk) {
         const std::int64_t n = std::min(ws.max_chunk, T - start);
         const TensorView rows =
@@ -150,13 +153,24 @@ void forward_impl(const ModelWeights& w, const ModelConfig& c, std::span<const s
 
 void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
              ModelState& state, Workspace& ws, TensorView logits, const Observer& observe) {
-    forward_impl(w, c, ids, state, ws, logits, TensorView(), observe);
+    forward_impl(w, c, ids, state, ws, logits, TensorView(), observe, ids.size() > 1);
+}
+
+void prefill(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
+             ModelState& state, Workspace& ws, TensorView logits, const Observer& observe) {
+    forward_impl(w, c, ids, state, ws, logits, TensorView(), observe, true);
 }
 
 void forward_hidden(const ModelWeights& w, const ModelConfig& c,
                     std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
                     TensorView logits, TensorView hidden) {
-    forward_impl(w, c, ids, state, ws, logits, hidden, {});
+    forward_impl(w, c, ids, state, ws, logits, hidden, {}, ids.size() > 1);
+}
+
+void prefill_hidden(const ModelWeights& w, const ModelConfig& c,
+                    std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
+                    TensorView logits, TensorView hidden) {
+    forward_impl(w, c, ids, state, ws, logits, hidden, {}, true);
 }
 
 void forward_verify(const ModelWeights& w, const ModelConfig& c,
@@ -208,7 +222,7 @@ std::vector<std::int32_t> generate_greedy(const ModelWeights& w, const ModelConf
     Tensor logits({c.vocab});
     std::vector<std::int32_t> out;
     out.reserve(static_cast<std::size_t>(max_new));
-    forward(w, c, prompt, state, ws, logits.view());  // prefill
+    prefill(w, c, prompt, state, ws, logits.view());
     while (static_cast<std::int64_t>(out.size()) < max_new) {
         const std::int32_t next = argmax(logits.view());
         out.push_back(next);

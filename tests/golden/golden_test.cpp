@@ -5,8 +5,8 @@
 //              can't pile up, so a failure points at one layer and one step.
 //   E2E.*      the real forward pass: our own outputs feed the next stage, like inference.
 //              Checks every dumped intermediate along the way, the logits, the greedy tokens
-//              (prefill once, then decode one token at a time with the state), and that
-//              prefill + decode gives bit-identical logits to recomputing from scratch.
+//              (prefill once, then decode one token at a time with the state), and
+//              bit-identical logits across prefill chunk boundaries.
 //
 // Which prompts run (ASan and TSan are slow):
 //   always:                 Layers.ShortChat; E2E.ShortChat in optimized builds
@@ -359,9 +359,8 @@ TEST(E2E, PrefillThenDecodeEqualsRecompute) {
 }
 
 // A prompt in 5-token chunks vs one chunk: the state carries between chunks exactly as
-// between decode steps, so the logits must be equal bit for bit. That also needs the prefill
-// matmul to give each row the same result whatever M is. Accelerate's sgemm does; a GEMM
-// whose summation order depends on M would need a tolerance here.
+// between decode steps, so the logits must be equal bit for bit. The prefill matmul must
+// keep the same summation order per row across both chunk sizes.
 TEST(E2E, ChunkedPrefillEqualsOneChunk) {
 #ifndef NDEBUG
     if (!env_on("BIBBITY_GOLDEN_ALL"))
@@ -386,6 +385,67 @@ TEST(E2E, ChunkedPrefillEqualsOneChunk) {
     }
     for (std::int64_t i = 0; i < c.vocab; ++i) {
         ASSERT_EQ(a.data()[i], b.data()[i]) << "logit " << i;
+    }
+}
+
+void expect_same_decode_state(const ModelState& got, const ModelState& want);
+
+void expect_prefill_bits_equal(const ModelState& a, const ModelState& b, ConstTensorView logits_a,
+                               const Tensor& logits_b) {
+    EXPECT_EQ(std::memcmp(logits_a.data(), logits_b.data(),
+                          static_cast<std::size_t>(logits_a.numel()) * sizeof(float)), 0)
+        << "logits (max absolute difference " << compare(logits_a, logits_b).max_abs << ")";
+    expect_same_decode_state(a, b);
+}
+
+TEST(E2E, ChunkedPrefillWithSingletonTailEqualsOneChunk) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    const std::vector<std::int32_t> ids = Golden("short_chat").ids("tokens");
+    ASSERT_GT(ids.size(), 2u);
+    const auto ctx = static_cast<std::int64_t>(ids.size());
+    ModelState full = make_state(c, ctx);
+    Workspace full_ws = make_workspace(c, ctx, ctx);
+    Tensor a({c.vocab});
+    Tensor b({c.vocab});
+    prefill(m->w, c, ids, full, full_ws, a.view());
+    for (const std::int64_t chunk : {ctx - 1, std::int64_t{1}}) {
+        SCOPED_TRACE(::testing::Message() << "chunk size " << chunk);
+        ModelState split = make_state(c, ctx);
+        Workspace split_ws = make_workspace(c, chunk, ctx);
+        prefill(m->w, c, ids, split, split_ws, b.view());
+        expect_prefill_bits_equal(split, full, b.view(), a);
+    }
+}
+
+TEST(E2E, SingletonAbsorbAfterRewindMatchesColdPrefill) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    const std::vector<std::int32_t> ids = Golden("short_chat").ids("tokens");
+    ASSERT_GT(ids.size(), 2u);
+    const auto ctx = static_cast<std::int64_t>(ids.size());
+    ModelState cold = make_state(c, ctx);
+    Workspace ws = make_workspace(c, ctx, ctx);
+    Tensor logits({c.vocab});
+    prefill(m->w, c, ids, cold, ws, logits.view());
+    for (const Drafter drafter : {Drafter::PromptLookup, Drafter::Both}) {
+        if (drafter == Drafter::Both && !m->w.mtp) continue;
+        SCOPED_TRACE(drafter_name(drafter));
+        SpeculativeDecoder decoder(m->w, c, ctx, 3, Rollback::Replay, DraftLength::Fixed, drafter);
+        decoder.prefill(std::span(ids).first(ids.size() - 1));
+        decoder.save_mark();
+        decoder.absorb(std::span(ids).last(1));
+        decoder.rewind_to_mark();
+        decoder.absorb(std::span(ids).last(1));
+        expect_prefill_bits_equal(decoder.state(), cold, decoder.logits(), logits);
     }
 }
 
@@ -480,6 +540,34 @@ TEST(E2E, PrefixCacheEqualsFromScratch) {
                 static_cast<long long>(cache.tokens()), static_cast<long long>(cache.checkpoints()),
                 static_cast<double>(cache.kv_bytes()) / 1e6,
                 static_cast<double>(cache.checkpoint_bytes()) / 1e6);
+}
+
+TEST(E2E, PrefixCacheWithSingletonSuffixEqualsFromScratch) {
+#ifndef NDEBUG
+    if (!env_on("BIBBITY_GOLDEN_ALL"))
+        GTEST_SKIP() << "slow under sanitizers; runs in optimized builds";
+#endif
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    const std::vector<std::int32_t> ids = Golden("short_chat").ids("tokens");
+    ASSERT_GT(ids.size(), 2u);
+    const auto ctx = static_cast<std::int64_t>(ids.size());
+    PrefixCache cache(c);
+    const CheckpointPolicy policy{0, true, false};
+    Workspace ws = make_workspace(c, ctx, ctx);
+    Tensor a({c.vocab});
+    Tensor b({c.vocab});
+    ModelState prefix = make_state(c, ctx);
+    prefill_with_cache(m->w, c, &cache, policy, std::span(ids).first(ids.size() - 1),
+                       prefix, ws, a.view());
+    ModelState resumed = make_state(c, ctx);
+    const PrefillStats stats =
+        prefill_with_cache(m->w, c, &cache, policy, ids, resumed, ws, a.view());
+    ASSERT_EQ(stats.resumed, ctx - 1);
+    ASSERT_EQ(stats.computed, 1);
+    ModelState cold = make_state(c, ctx);
+    prefill(m->w, c, ids, cold, ws, b.view());
+    expect_prefill_bits_equal(resumed, cold, a.view(), b);
 }
 
 // The eviction sweep runs on a metadata-only cache without the model. That's only valid if
@@ -616,6 +704,33 @@ TEST(E2E, RecurrenceReplayIsExact) {
     }
 }
 
+void expect_same_decode_state(const ModelState& got, const ModelState& want) {
+    ASSERT_EQ(got.pos, want.pos);
+    for (std::size_t l = 0; l < got.delta.size(); ++l) {
+        if (got.delta[l].s.empty()) {
+            ASSERT_EQ(got.kv[l].len, want.kv[l].len) << "layer " << l;
+            const auto row = static_cast<std::size_t>(got.kv[l].head_dim()) * sizeof(float);
+            for (std::int64_t p = 0; p < got.kv[l].len; ++p) {
+                for (std::int64_t h = 0; h < got.kv[l].kv_heads(); ++h) {
+                    ASSERT_EQ(std::memcmp(got.kv[l].key(p, h), want.kv[l].key(p, h), row), 0)
+                        << "key, layer " << l << ", pos " << p;
+                    ASSERT_EQ(std::memcmp(got.kv[l].value(p, h), want.kv[l].value(p, h), row), 0)
+                        << "value, layer " << l << ", pos " << p;
+                }
+            }
+            continue;
+        }
+        const DeltaNetState& a = got.delta[l];
+        const DeltaNetState& b = want.delta[l];
+        ASSERT_EQ(std::memcmp(a.s.data(), b.s.data(),
+                              static_cast<std::size_t>(a.s.numel()) * sizeof(float)), 0)
+            << "DeltaNet state, layer " << l;
+        ASSERT_EQ(std::memcmp(a.conv.data(), b.conv.data(),
+                              static_cast<std::size_t>(a.conv.numel()) * sizeof(float)), 0)
+            << "conv state, layer " << l;
+    }
+}
+
 // Speculative decoding verifies drafts with exactly the arithmetic of one-token decode steps
 // and rolls the state back exactly, so it must produce greedy's tokens, and end in greedy's
 // state bit for bit: every DeltaNet matrix, conv row and KV entry. Both rollbacks, two
@@ -639,7 +754,7 @@ TEST(E2E, SpeculativeEqualsGreedy) {
         Workspace ws = make_workspace(c, kDefaultChunk, ctx);
         Tensor logits({c.vocab});
         ModelState greedy_state = make_state(c, ctx);
-        forward(m->w, c, prompt, greedy_state, ws, logits.view());
+        prefill(m->w, c, prompt, greedy_state, ws, logits.view());
         std::vector<std::int32_t> greedy;
         while (static_cast<std::int64_t>(greedy.size()) < kNew) {
             greedy.push_back(argmax(logits.view()));

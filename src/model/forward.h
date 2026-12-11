@@ -3,9 +3,8 @@
 // The full text model: embedding, 24 layers (DeltaNet or gated attention + SwiGLU FFN, each
 // with a residual), final norm, tied output layer.
 //
-// Prefill and decode are the same code with a different token count: a prompt goes through
-// in chunks of up to ws.max_chunk tokens, a decode step is one token. ops::linear picks the
-// GEMM for a chunk and the GEMV for one token.
+// A prompt goes through in chunks of up to ws.max_chunk tokens, using GEMM even for a
+// one-token chunk. A decode step uses GEMV.
 //
 // Memory: everything a call needs comes from the Workspace (allocated once) and the
 // ModelState (allocated once per sequence). A decode step makes zero heap allocations
@@ -44,16 +43,24 @@ Workspace make_workspace(const ModelConfig& c, std::int64_t max_chunk, std::int6
 // chunk (the golden arrays cover the whole prompt). Leave empty for normal runs.
 using Observer = std::function<void(std::string_view name, ConstTensorView value)>;
 
-// Run `ids` through the model, continuing from `state` (state.pos is the first token's
-// position) and updating it. Writes the logits for the last token to `logits` [vocab]:
-// generation only ever needs the last position, and all of them would be a [T, 248320]
-// matmul.
+// Run `ids` through the model, updating `state` and writing the last token's logits [vocab].
+// Uses decode arithmetic for a single token. Multi-token calls use prefill arithmetic.
 void forward(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
+             ModelState& state, Workspace& ws, TensorView logits, const Observer& observe = {});
+
+// Ingest prompt tokens, including a singleton prompt or a singleton suffix after resume.
+// Qwen3.5-0.8B's logits and state are independent of how its prompt is split into calls.
+void prefill(const ModelWeights& w, const ModelConfig& c, std::span<const std::int32_t> ids,
              ModelState& state, Workspace& ws, TensorView logits, const Observer& observe = {});
 
 // forward() that also writes every token's final-norm hidden state to hidden [T, hidden]
 // (caller-owned): the input of the MTP block, which needs one row per position.
 void forward_hidden(const ModelWeights& w, const ModelConfig& c,
+                    std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
+                    TensorView logits, TensorView hidden);
+
+// Like prefill(), also writing every token's final-norm hidden state to hidden [T, hidden].
+void prefill_hidden(const ModelWeights& w, const ModelConfig& c,
                     std::span<const std::int32_t> ids, ModelState& state, Workspace& ws,
                     TensorView logits, TensorView hidden);
 

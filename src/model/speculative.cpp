@@ -176,7 +176,7 @@ void SpeculativeDecoder::absorb(std::span<const std::int32_t> ids) {
     context_.insert(context_.end(), ids.begin(), ids.end());
     shadow_ = -1;
     if (!uses_mtp()) {
-        forward(w_, c_, ids, state_, ws_, logits_.view());
+        bibbity::prefill(w_, c_, ids, state_, ws_, logits_.view());
         return;
     }
     // In chunk-sized pieces, so the hidden rows land straight in the pending buffer.
@@ -184,7 +184,7 @@ void SpeculativeDecoder::absorb(std::span<const std::int32_t> ids) {
         const auto n = static_cast<std::int64_t>(
             std::min<std::size_t>(ids.size() - at, static_cast<std::size_t>(ws_.max_chunk)));
         if (pend_n_ + n > kPendingRows) flush_pending();
-        forward_hidden(w_, c_, ids.subspan(at, static_cast<std::size_t>(n)), state_, ws_,
+        prefill_hidden(w_, c_, ids.subspan(at, static_cast<std::size_t>(n)), state_, ws_,
                        logits_.view(), pend_.view().slice(pend_n_, pend_n_ + n));
         pend_n_ += n;
         at += static_cast<std::size_t>(n);

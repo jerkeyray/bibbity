@@ -117,6 +117,35 @@ TEST(OpsBf16, MatmulEqualsFp32BitForBit) {
     }
 }
 
+TEST(OpsBf16, SingletonGemmMatchesBatchedModelProjectionsInBothFormats) {
+    Rng rng(16);
+    const Shape projections[] = {{16, 1024},   {512, 1024},  {1024, 2048}, {1024, 3584},
+                                 {2048, 1024}, {3584, 1024}, {4096, 1024}, {6144, 1024}};
+    for (const Shape s : projections) {
+        SCOPED_TRACE(::testing::Message() << "n " << s.n << ", k " << s.k);
+        const Weights w(s.n, s.k, rng);
+        Tensor f32({1, s.n});
+        Tensor bf16({1, s.n});
+        for (const std::int64_t m : {2, 5, 256}) {
+            SCOPED_TRACE(::testing::Message() << "m " << m);
+            const Tensor x = random_floats({m, s.k}, rng);
+            Tensor batch({m, s.n});
+            ops::matmul_fast(x.view(), w.f32.view(), batch.view());
+            for (const std::int64_t t : {std::int64_t{0}, m / 2, m - 1}) {
+                const auto row = x.view().slice(t, t + 1);
+                ops::matmul_fast(row, w.f32.view(), f32.view());
+                ops::matmul_bf16(row, w.view(s.n, s.k), bf16.view());
+                std::int64_t at = 0;
+                const float* want = batch.view().row(t).data();
+                ASSERT_TRUE(bit_equal(f32.data(), want, s.n, &at))
+                    << "fp32: row " << t << ", " << at;
+                ASSERT_TRUE(bit_equal(bf16.data(), want, s.n, &at))
+                    << "bf16: row " << t << ", " << at;
+            }
+        }
+    }
+}
+
 TEST(OpsBf16, LinearAndEmbeddingDispatch) {
     Rng rng(14);
     const Weights w(40, 64, rng);
