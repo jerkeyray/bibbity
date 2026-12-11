@@ -90,8 +90,7 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
       state_(make_state(c, max_context)),
       ws_(make_workspace(c, kDefaultChunk, max_context)),
       logits_({c.vocab}),
-      verify_({max_draft + 1, c.vocab}),
-      redo_({max_draft + 1, c.vocab}) {
+      verify_({max_draft + 1, c.vocab}) {
     BIBBITY_CHECK(max_draft >= 1 && max_draft + 1 <= ops::kSmallBatchMax,
                   "SpeculativeDecoder: max_draft must be 1 to kSmallBatchMax - 1");
     if (rollback_ == Rollback::Replay) {
@@ -103,6 +102,8 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
             const auto n = static_cast<std::int64_t>(replay_layers_.size());
             replay_recall_ = Tensor({n, c.lin_v_heads, c.lin_v_dim});
         }
+    } else {
+        redo_ = Tensor({max_draft + 1, c.vocab});
     }
     snapshot_into(state_, snap_);  // allocate the snapshot buffers once
     draft_vocab_ = std::min(kDefaultDraftVocab, c.vocab);
@@ -428,24 +429,31 @@ std::vector<std::int32_t> SpeculativeDecoder::generate(
         } else {
             observe(p_lookup_, a, a < n - 1);
         }
-        bool stop = false;
-        for (std::int64_t i = 0; i < a && !stop; ++i) {
+        // As in plain decode, emit the token that ends generation without absorbing it.
+        std::int64_t committed = 0;
+        while (committed < a && committed + 1 < budget &&
+               draft_[static_cast<std::size_t>(committed)] != eos) {
+            ++committed;
+        }
+        const bool stop = committed < a;
+        const std::int64_t emitted = stop ? committed + 1 : committed;
+        for (std::int64_t i = 0; i < emitted; ++i) {
             const std::int32_t d = draft_[static_cast<std::size_t>(i)];
             out.push_back(d);
             context_.push_back(d);
             if (on_token) on_token(d);
-            stop = d == eos;
         }
-        std::copy_n(p.row(a).data(), c_.vocab, logits_.data());
-        if (a < n - 1) {
+        std::copy_n(p.row(committed).data(), c_.vocab, logits_.data());
+        const std::int64_t keep = committed + 1;  // includes g, absorbed in this verify pass
+        if (keep < n) {
             t0 = Clock::now();
-            roll_back(chunk_, a + 1);
+            roll_back(chunk_, keep);
             const double rb_ms = ms_since(t0);
             stats_.rollback_ms += rb_ms;
             ema(rollback_ms_, rb_ms, kAlphaCost);
             ++stats_.rollbacks;
         }
-        if (uses_mtp()) push_pending(verify_h_.view().slice(0, a + 1));
+        if (uses_mtp()) push_pending(verify_h_.view().slice(0, keep));
         if (stop) break;
     }
     stats_.total_ms += ms_since(t_start);

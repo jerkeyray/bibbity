@@ -437,8 +437,12 @@ int cmd_chat_worker(const std::string& dir, std::int64_t ctx, bool sample, std::
     const std::unique_ptr<Loaded> m = load_model(dir, true);
     if (!m) return 1;
     std::optional<SamplingParams> sampling;
-    if (sample) sampling = qwen_recommended(seed);
-    if (!drafter) drafter = m->w.mtp ? Drafter::Both : Drafter::PromptLookup;
+    if (sample) {
+        sampling = qwen_recommended(seed);
+        drafter = Drafter::PromptLookup;  // sampled decode makes no drafts
+    } else if (!drafter) {
+        drafter = m->w.mtp ? Drafter::Both : Drafter::PromptLookup;
+    }
     if (*drafter != Drafter::PromptLookup && !m->w.mtp) {
         std::printf("ERR this checkpoint has no MTP block\n");
         return 1;

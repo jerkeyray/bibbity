@@ -4,8 +4,8 @@
 // Each step: the next token g is certain (argmax of the current logits). A cheap draft guesses
 // the k tokens after it. The model checks [g, d1..dk] in one forward_verify
 // pass, which gives exactly the logits k + 1 decode steps would. Drafts are accepted while
-// they match the model's own argmax; with a accepted the model has absorbed k - a tokens too
-// many, and the state is rolled back to the last accepted one.
+// they match the model's own argmax. The state is rolled back to the portion of the verified
+// prefix that greedy decoding would absorb, leaving the token that ends generation unabsorbed.
 //
 // The KV cache rolls back by trimming its length. The DeltaNet state can't be trimmed: every
 // token has been folded into it. Two ways back, both exact:
@@ -89,8 +89,8 @@ struct SpecStats {
     std::int64_t verifies = 0;     // steps that checked at least one draft
     std::int64_t plain_steps = 0;  // steps with no draft: an ordinary decode step
     std::int64_t drafted = 0;      // draft tokens checked
-    std::int64_t accepted = 0;     // draft tokens accepted
-    std::int64_t rollbacks = 0;    // verifies that rejected something
+    std::int64_t accepted = 0;     // matching draft prefix before applying the stopping boundary
+    std::int64_t rollbacks = 0;    // verifies that trimmed the absorbed state
     std::int64_t shadows = 0;      // free guesses checked during plain steps
     std::int64_t shadow_hits = 0;
     std::int64_t mtp_drafted = 0;  // of drafted / accepted: the MTP block's share

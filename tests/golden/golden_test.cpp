@@ -743,6 +743,7 @@ TEST(E2E, SpeculativeEqualsGreedy) {
     BIBBITY_GOLDEN_SETUP(std::string("code"), m);
     const ModelConfig& c = m->cfg;
     constexpr std::int64_t kNew = 48;
+    std::int64_t drafted = 0;
     std::int64_t accepted = 0;
     std::int64_t rollbacks = 0;
     for (const char* prompt_name : {"code", "long_context"}) {
@@ -791,45 +792,85 @@ TEST(E2E, SpeculativeEqualsGreedy) {
                 spec.prefill(prompt);
                 const std::vector<std::int32_t> got = spec.generate(kNew, kImEnd);
                 ASSERT_EQ(got, greedy);
+                drafted += spec.stats().drafted;
                 accepted += spec.stats().accepted;
                 rollbacks += spec.stats().rollbacks;
 
-                // Bring a greedy state to the same position by one-token steps, then compare.
-                const ModelState& s = spec.state();
-                ModelState want = make_state(c, ctx);
-                forward(m->w, c, prompt, want, ws, logits.view());
-                for (std::int64_t i = 0; want.pos < s.pos; ++i) {
-                    const std::int32_t one[] = {got[static_cast<std::size_t>(i)]};
-                    forward(m->w, c, one, want, ws, logits.view());
-                }
-                ASSERT_EQ(want.pos, s.pos);
-                for (std::size_t l = 0; l < s.delta.size(); ++l) {
-                    if (s.delta[l].s.empty()) {
-                        ASSERT_EQ(s.kv[l].len, want.kv[l].len) << "layer " << l;
-                        const auto row = static_cast<std::size_t>(s.kv[l].head_dim()) * 4;
-                        for (std::int64_t p = 0; p < s.kv[l].len; ++p) {
-                            for (std::int64_t h = 0; h < s.kv[l].kv_heads(); ++h) {
-                                ASSERT_EQ(std::memcmp(s.kv[l].key(p, h), want.kv[l].key(p, h), row),
-                                          0) << "key, layer " << l << ", pos " << p;
-                                ASSERT_EQ(std::memcmp(s.kv[l].value(p, h), want.kv[l].value(p, h),
-                                                      row),
-                                          0) << "value, layer " << l << ", pos " << p;
-                            }
-                        }
-                        continue;
-                    }
-                    ASSERT_EQ(std::memcmp(s.delta[l].s.data(), want.delta[l].s.data(),
-                                          static_cast<std::size_t>(s.delta[l].s.numel()) * 4), 0)
-                        << "DeltaNet state, layer " << l;
-                    ASSERT_EQ(std::memcmp(s.delta[l].conv.data(), want.delta[l].conv.data(),
-                                          static_cast<std::size_t>(s.delta[l].conv.numel()) * 4), 0)
-                        << "conv state, layer " << l;
-                }
+                ASSERT_NO_FATAL_FAILURE(expect_same_decode_state(spec.state(), greedy_state));
             }
         }
     }
     EXPECT_GT(accepted, 0) << "no draft was ever accepted: the test didn't exercise anything";
-    EXPECT_GT(rollbacks, 0) << "no draft was ever rejected: rollback wasn't exercised";
+    EXPECT_GT(drafted, accepted) << "no draft was ever rejected";
+    EXPECT_GT(rollbacks, 0) << "rollback wasn't exercised";
+}
+
+void expect_speculative_stop(const Model& m, bool stop_at_eos) {
+    // "Copy this list verbatim and output only the list: red green blue yellow orange
+    // purple black white." The assistant prefix ends in "red", so the first greedy
+    // token (" green") matches the list and lookup drafts the next four colors.
+    const std::vector<std::int32_t> prompt = {
+        248045, 846, 198, 11762, 411, 1103, 2652, 52907, 321, 2468, 1132, 279, 1103, 25,
+        2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 13, 248046, 198,
+        248045, 74455, 198, 248068, 271, 248069, 271, 1114,
+    };
+    constexpr std::int64_t kNew = 5;
+    constexpr std::int64_t kDraft = kNew - 1;
+    const auto ctx = static_cast<std::int64_t>(prompt.size()) + kNew;
+    const ModelConfig& c = m.cfg;
+    std::int32_t eos = kImEnd;
+    if (stop_at_eos) {
+        const auto full = generate_greedy(m.w, c, prompt, kNew, kImEnd);
+        ASSERT_EQ(full.size(), kNew);
+        eos = full[2];  // the second draft token, with matching drafts still to follow
+    }
+
+    Workspace ws = make_workspace(c, kDefaultChunk, ctx);
+    Tensor logits({c.vocab});
+    ModelState want = make_state(c, ctx);
+    prefill(m.w, c, prompt, want, ws, logits.view());
+    std::vector<std::int32_t> greedy;
+    while (static_cast<std::int64_t>(greedy.size()) < kNew) {
+        greedy.push_back(argmax(logits.view()));
+        if (greedy.back() == eos || static_cast<std::int64_t>(greedy.size()) == kNew) break;
+        const std::int32_t one[] = {greedy.back()};
+        forward(m.w, c, one, want, ws, logits.view());
+    }
+    ASSERT_EQ(greedy.size(), stop_at_eos ? 3 : kNew);
+    auto context = prompt;
+    context.insert(context.end(), greedy.begin(), greedy.end());
+
+    // Fixed length picks lookup when it matches. Enable MTP when available to also check
+    // that only the absorbed tokens enter its cache and pending buffer.
+    const Drafter drafter = m.w.mtp ? Drafter::Both : Drafter::PromptLookup;
+    for (Rollback rollback : {Rollback::Recompute, Rollback::Replay}) {
+        SCOPED_TRACE(rollback_name(rollback));
+        SpeculativeDecoder spec(m.w, c, ctx, kDraft, rollback, DraftLength::Fixed, drafter);
+        spec.prefill(prompt);
+        std::vector<std::int32_t> streamed;
+        const auto out = spec.generate(kNew, eos, [&](std::int32_t id) { streamed.push_back(id); });
+        EXPECT_EQ(out, greedy);
+        EXPECT_EQ(streamed, greedy);
+        EXPECT_EQ(spec.stats().verifies, 1);
+        EXPECT_EQ(spec.stats().drafted, kDraft);
+        EXPECT_EQ(spec.stats().accepted, kDraft);
+        EXPECT_EQ(spec.stats().mtp_drafted, 0);
+        EXPECT_EQ(spec.context(), context);
+        if (m.w.mtp) EXPECT_EQ(spec.mtp_cache().len + spec.mtp_pending(), want.pos);
+        expect_same_decode_state(spec.state(), want);
+        const auto bytes = static_cast<std::size_t>(c.vocab) * sizeof(float);
+        EXPECT_EQ(std::memcmp(spec.logits().data(), logits.data(), bytes), 0);
+    }
+}
+
+TEST(E2E, SpeculativeStopsInsideAcceptedDraftAtEos) {
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    expect_speculative_stop(*m, true);
+}
+
+TEST(E2E, SpeculativeStopsWhenAcceptedDraftFillsBudget) {
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    expect_speculative_stop(*m, false);
 }
 
 // The MTP drafter's bookkeeping: after a speculative run its cache must hold exactly what the
@@ -879,7 +920,11 @@ TEST(E2E, MtpDraftCacheEqualsBatch) {
             for (std::int64_t i = 0; i < want.head_dim(); ++i) {
                 for (const auto& [a, b] : {std::pair{got_kv.key(p, h)[i], want.key(p, h)[i]},
                                            std::pair{got_kv.value(p, h)[i], want.value(p, h)[i]}}) {
-                    num = std::max(num, static_cast<double>(std::abs(a - b)));
+                    const float diff = std::abs(a - b);
+                    ASSERT_TRUE(std::isfinite(a) && std::isfinite(b) && std::isfinite(diff))
+                        << "non-finite cache comparison at pos " << p << ", head " << h
+                        << ", dimension " << i;
+                    num = std::max(num, static_cast<double>(diff));
                     den = std::max(den, static_cast<double>(std::abs(b)));
                 }
             }
