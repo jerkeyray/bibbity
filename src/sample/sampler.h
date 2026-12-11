@@ -49,6 +49,9 @@ public:
     // the penalty is about the model repeating itself.
     void observe(std::int32_t token);
 
+    // Forget generated tokens and restart the original seeded stream.
+    void reset();
+
     const SamplingParams& params() const { return p_; }
 
 private:

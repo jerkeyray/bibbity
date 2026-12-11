@@ -154,6 +154,33 @@ TEST(Safetensors, MissingFileIsAnError) {
     EXPECT_NE(st.error().find("cannot open"), std::string::npos);
 }
 
+TEST(Safetensors, RejectsDimensionOutsideInt64) {
+    const TempSafetensors file(
+        R"({"w":{"dtype":"F32","shape":[9223372036854775808],"data_offsets":[0,0]}})", {});
+    const Result<Safetensors> st = Safetensors::open(file.path());
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.error().find("shape entries"), std::string::npos);
+}
+
+TEST(Safetensors, RejectsByteCountOverflow) {
+    const TempSafetensors file(
+        R"({"w":{"dtype":"F32","shape":[4611686018427387904],"data_offsets":[0,0]}})", {});
+    const Result<Safetensors> st = Safetensors::open(file.path());
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.error().find("byte length is too large"), std::string::npos);
+}
+
+TEST(Safetensors, RejectsReshapeElementCountOverflow) {
+    const TempSafetensors file(kHeader, two_tensor_data());
+    const Result<Safetensors> st = Safetensors::open(file.path());
+    ASSERT_TRUE(st.ok()) << st.error();
+    const std::int64_t stored[] = {2, 3};
+    const std::int64_t overflow[] = {4294967296, 4294967296};
+    const auto result = st.value().load_fp32("w", stored, overflow);
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.error().find("output shape is too large"), std::string::npos);
+}
+
 TEST(Safetensors, MappedFileMoves) {
     const TempSafetensors file(kHeader, two_tensor_data());
     Result<MappedFile> a = MappedFile::open(file.path());

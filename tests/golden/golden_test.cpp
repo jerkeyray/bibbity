@@ -1028,6 +1028,25 @@ TEST(E2E, Long4k) {
     e2e_test("long_4k");
 }
 
+TEST(E2E, SampledChatResetMatchesFreshSession) {
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const std::vector<std::int32_t> prompt = Golden("short_chat").ids("tokens");
+    const std::int64_t header_end = assistant_header_end(prompt);
+    const SamplingParams sampling = qwen_recommended(42);
+    ChatSession reused(m->w, m->cfg, 256, sampling);
+    ChatSession fresh(m->w, m->cfg, 256, sampling);
+    auto reply = [&](ChatSession& chat) {
+        std::vector<std::int32_t> tokens;
+        chat.turn(prompt, header_end, 8, kImEnd,
+                  [&](std::int32_t token) { tokens.push_back(token); });
+        return tokens;
+    };
+
+    ASSERT_FALSE(reply(reused).empty());
+    reused.reset();
+    const auto expected = reply(fresh);
+    EXPECT_EQ(reply(reused), expected);
+}
 
 }  // namespace
 }  // namespace bibbity

@@ -32,7 +32,7 @@ struct DeltaNetState {
     // allocated (enable_recurrence_log).
     Tensor log;
     Tensor conv_log;          // [R, qkv_dim]: the same tokens' pre-conv inputs, for the conv state
-    std::int64_t logged = 0;  // tokens written to the logs so far
+    std::int64_t logged = 0;  // tokens written this sequence; modulo capacity gives the next slot
 };
 
 

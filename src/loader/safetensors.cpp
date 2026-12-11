@@ -168,12 +168,10 @@ Result<Safetensors> Safetensors::open(const std::string& path) {
                 return bad("shape entries must be non-negative integers");
             }
             const std::int64_t dim = d.as_int64();
-            // A hostile header could make the product overflow int64 (UB): check each step.
-            if (dim != 0 && info.numel > (std::int64_t{1} << 62) / dim) {
+            if (__builtin_mul_overflow(info.numel, dim, &info.numel)) {
                 return bad("shape is too large");
             }
             info.shape.push_back(dim);
-            info.numel *= dim;
         }
         const json::Value& b = offs->as_array()[0];
         const json::Value& en = offs->as_array()[1];
@@ -183,8 +181,12 @@ Result<Safetensors> Safetensors::open(const std::string& path) {
             return bad("data_offsets out of bounds");
         }
         const std::int64_t nbytes = en.as_int64() - b.as_int64();
-        if (info.dtype != DType::Other && nbytes != info.numel * dtype_size(info.dtype)) {
-            return bad("byte length doesn't match shape and dtype");
+        if (info.dtype != DType::Other) {
+            std::int64_t expected_bytes = 0;
+            if (__builtin_mul_overflow(info.numel, dtype_size(info.dtype), &expected_bytes)) {
+                return bad("byte length is too large");
+            }
+            if (nbytes != expected_bytes) return bad("byte length doesn't match shape and dtype");
         }
         info.data =
             data.subspan(static_cast<std::size_t>(b.as_int64()), static_cast<std::size_t>(nbytes));
@@ -227,23 +229,23 @@ Result<Tensor> Safetensors::load_fp32(std::string_view name, std::span<const std
     const std::span<const std::int64_t> out_shape = as_shape.empty() ? expected : as_shape;
     std::int64_t out_numel = 1;
     for (std::int64_t d : out_shape) {
-        out_numel *= d;
+        if (__builtin_mul_overflow(out_numel, d, &out_numel)) {
+            return err("tensor ", info->name, ": output shape is too large");
+        }
     }
     BIBBITY_CHECK(out_numel == info->numel, "load_fp32: as_shape must keep the element count");
     if (out_shape.size() > static_cast<std::size_t>(kMaxRank) || info->numel == 0) {
         return err("tensor ", info->name, ": unsupported rank or empty");
     }
 
+    if (info->dtype == DType::Other) {
+        return err("tensor ", info->name, ": unsupported dtype ", info->dtype_name);
+    }
     Tensor t(out_shape);
-    switch (info->dtype) {
-        case DType::BF16:
-            bf16_to_fp32(info->data.data(), info->numel, t.data());
-            break;
-        case DType::F32:
-            std::memcpy(t.data(), info->data.data(), static_cast<std::size_t>(info->numel) * 4);
-            break;
-        case DType::Other:
-            return err("tensor ", info->name, ": unsupported dtype ", info->dtype_name);
+    if (info->dtype == DType::BF16) {
+        bf16_to_fp32(info->data.data(), info->numel, t.data());
+    } else {
+        std::memcpy(t.data(), info->data.data(), info->data.size());
     }
     return t;
 }

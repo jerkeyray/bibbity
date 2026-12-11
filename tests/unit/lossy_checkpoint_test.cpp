@@ -3,11 +3,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
+#include "layers/layers.h"
 #include "loader/config.h"
 #include "research/lossy_checkpoint.h"
 #include "state/state.h"
@@ -102,6 +105,59 @@ TEST(LossyCheckpoint, ReplayBytesCountStateLogAndConv) {
     EXPECT_EQ(replay_bytes(c, keep, replay, 5, false), 1 * 4 * 4 + 3 * 5 * 6 * 4 + conv);
     EXPECT_EQ(replay_bytes(c, keep, replay, 5, true), 1 * 4 * 2 + 3 * 5 * 6 * 2 + conv);
     EXPECT_EQ(replay_bytes(c, keep, replay, 0, true), 1 * 4 * 2 + conv);
+}
+
+TEST(LossyCheckpoint, ResetDiscardsWrappedRecurrenceHistory) {
+    ModelConfig c = tiny();
+    c.layers = {LayerType::DeltaNet};
+    c.hidden = 2;
+    constexpr std::int64_t kLogSlots = 3;
+    ModelState reused = make_state(c, 8);
+    ModelState fresh = make_state(c, 8);
+    enable_recurrence_log(reused, kLogSlots);
+    enable_recurrence_log(fresh, kLogSlots);
+
+    DeltaNetWeights w;
+    Tensor qkv({c.lin_qkv_dim(), c.hidden});
+    std::fill_n(qkv.data(), qkv.numel(), 0.5f);
+    w.in_proj_qkv = Weight::f32(std::move(qkv));
+    w.in_proj_z = Weight::f32(Tensor::zeros({c.lin_v_heads * c.lin_v_dim, c.hidden}));
+    w.in_proj_a = Weight::f32(Tensor::zeros({c.lin_v_heads, c.hidden}));
+    w.in_proj_b = Weight::f32(Tensor::zeros({c.lin_v_heads, c.hidden}));
+    w.conv = Tensor({c.lin_qkv_dim(), c.conv_kernel});
+    std::fill_n(w.conv.data(), w.conv.numel(), 0.5f);
+    w.dt_bias = Tensor::zeros({c.lin_v_heads});
+    w.a_log = Tensor::zeros({c.lin_v_heads});
+    w.norm = Tensor::zeros({c.lin_v_dim});
+    w.out_proj = Weight::f32(Tensor::zeros({c.hidden, c.lin_v_heads * c.lin_v_dim}));
+
+    constexpr std::int64_t kOldTokens = kLogSlots + 1;
+    Arena arena(1024);
+    Tensor old_input({kOldTokens, c.hidden});
+    std::fill_n(old_input.data(), old_input.numel(), 1.0f);
+    Tensor old_out({kOldTokens, c.hidden});
+    layers::deltanet_forward(w, c, old_input.view(), reused.delta[0], old_out.view(), arena);
+    ASSERT_EQ(reused.delta[0].logged, kOldTokens);
+
+    reset_state(reused);
+    EXPECT_EQ(reused.delta[0].logged, 0);
+    ASSERT_EQ(reused.delta[0].log.shape(0), kLogSlots);
+
+    Tensor input({1, c.hidden});
+    std::fill_n(input.data(), input.numel(), 0.5f);
+    Tensor out({1, c.hidden});
+    for (ModelState* st : {&reused, &fresh}) {
+        layers::deltanet_forward(w, c, input.view(), st->delta[0], out.view(), arena);
+        EXPECT_EQ(st->delta[0].logged, 1);
+    }
+
+    const Tensor& expected = fresh.delta[0].s;
+    ASSERT_NE(expected.data()[0], 0.0f);
+    const HeadMask replay = {{true, true}};
+    replay_heads(reused, replay, kLogSlots, false);
+    const Tensor& actual = reused.delta[0].s;
+    EXPECT_TRUE(std::equal(actual.data(), actual.data() + actual.numel(), expected.data()))
+        << "replayed first entry " << actual.data()[0] << ", expected " << expected.data()[0];
 }
 
 }  // namespace

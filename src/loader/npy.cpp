@@ -70,7 +70,10 @@ Result<NpyHeader> parse_header(const std::string& bytes, const std::string& path
         std::int64_t v = 0;
         std::size_t i = 0;
         while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-            v = v * 10 + (s[i] - '0');
+            if (__builtin_mul_overflow(v, 10, &v) ||
+                __builtin_add_overflow(v, s[i] - '0', &v)) {
+                return err(path, ": shape dimension is too large");
+            }
             ++i;
         }
         if (i == 0) return err(path, ": bad shape in .npy header");
@@ -96,8 +99,14 @@ Result<NpyHeader> open_npy(const std::string& path, const char* want_descr, std:
         return err(path, ": Fortran-order arrays are not supported");
     }
     std::int64_t n = 1;
-    for (std::int64_t d : h.value().shape) n *= d;
-    if (bytes.size() - h.value().data_offset != static_cast<std::size_t>(n) * 4) {
+    for (std::int64_t d : h.value().shape) {
+        if (__builtin_mul_overflow(n, d, &n)) return err(path, ": shape is too large");
+    }
+    std::size_t data_size = 0;
+    if (__builtin_mul_overflow(n, 4, &data_size)) {
+        return err(path, ": data size is too large");
+    }
+    if (bytes.size() - h.value().data_offset != data_size) {
         return err(path, ": data size doesn't match shape");
     }
     return h;

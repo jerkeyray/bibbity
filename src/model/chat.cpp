@@ -27,6 +27,7 @@ ChatSession::ChatSession(const ModelWeights& w, const ModelConfig& c, std::int64
 
 void ChatSession::reset() {
     spec_.reset();
+    if (sampler_) sampler_->reset();
 }
 
 TurnStats ChatSession::turn(std::span<const std::int32_t> conversation, std::int64_t header_end,

@@ -46,6 +46,11 @@ void Sampler::observe(std::int32_t token) {
     seen_[static_cast<std::size_t>(token)] = 1;
 }
 
+void Sampler::reset() {
+    std::fill(seen_.begin(), seen_.end(), 0);
+    rng_ = Rng(p_.seed);
+}
+
 std::int32_t Sampler::sample(ConstTensorView logits) {
     const auto V = static_cast<std::int64_t>(cand_.size());
     BIBBITY_CHECK(logits.numel() == V, "sampler: logits must have vocab entries");

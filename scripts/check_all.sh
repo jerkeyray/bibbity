@@ -20,7 +20,7 @@ echo "== tsan"
 cmake --workflow --preset tsan
 
 echo "== release, all golden prompts"
-BIBBITY_GOLDEN_ALL=1 cmake --workflow --preset release
+BIBBITY_GOLDEN_ALL=1 BIBBITY_GOLDEN_4K=1 cmake --workflow --preset release
 
 echo "== leaks"
 scripts/leaks.sh

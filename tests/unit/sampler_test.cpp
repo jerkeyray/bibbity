@@ -161,6 +161,34 @@ TEST(Sampler, SameSeedSameSequenceDifferentSeedDifferent) {
     EXPECT_NE(run(11), run(12));
 }
 
+TEST(Sampler, ResetClearsPresencePenaltyHistory) {
+    Tensor logits = make_logits({1.0f, 0.0f});
+    SamplingParams p;
+    p.presence_penalty = 2.0f;
+    Sampler s(2, p);
+    s.observe(0);
+    ASSERT_EQ(s.sample(logits.view()), 1);
+
+    s.reset();
+    Sampler fresh(2, p);
+    EXPECT_EQ(s.sample(logits.view()), fresh.sample(logits.view()));
+}
+
+TEST(Sampler, ResetRestartsTheSeededStream) {
+    Tensor logits = make_logits({0.0f, 0.0f, 0.0f, 0.0f});
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.seed = 42;
+    Sampler s(4, p);
+    s.sample(logits.view());
+
+    s.reset();
+    Sampler fresh(4, p);
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_EQ(s.sample(logits.view()), fresh.sample(logits.view())) << "draw " << i;
+    }
+}
+
 TEST(Sampler, MaskedLogitsAreNeverSampled) {
     const float ninf = -std::numeric_limits<float>::infinity();
     Tensor l = make_logits({ninf, 0.0f, ninf, 0.0f});

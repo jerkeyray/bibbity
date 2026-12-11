@@ -41,6 +41,7 @@ void reset_state(ModelState& s) {
         if (d.s.empty()) continue;
         std::fill_n(d.s.data(), d.s.numel(), 0.0f);
         std::fill_n(d.conv.data(), d.conv.numel(), 0.0f);
+        d.logged = 0;
     }
 }
 
