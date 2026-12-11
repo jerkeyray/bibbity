@@ -6,10 +6,11 @@
 #include <cmath>
 #include <cstring>
 
+#include "layers/delta_rule.h"
 #include "layers/layers.h"
 #include "ops/ops.h"
-#include "runtime/check.h"
 #include "runtime/trace.h"
+#include "sched/thread_pool.h"
 
 namespace bibbity::layers {
 
@@ -106,58 +107,37 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
         }
     }
 
-    // 3. The recurrence. S (per head, Dk x Dv, v contiguous) is a fixed-size memory:
-    //      S      = S * decay                 forget a little
-    //      recall = Sᵀ k                      what S currently returns for key k
-    //      delta  = (v - recall) * beta       the correction toward v
-    //      S      = S + k ⊗ delta             write it
-    //      o      = Sᵀ q                      read with q
-    //    Two passes over S per token: decay + recall, then write + read.
+    // 3. Keep each head's state hot across the chunk. Only its task touches that
+    //    head's state, scratch, output and log entries, and tokens stay in order.
     const TensorView o = arena.alloc({T, H, Dv});
-    const TensorView recall = arena.alloc({Dv});
-    std::fill_n(o.data(), o.numel(), 0.0f);
+    const TensorView recall = arena.alloc({H, Dv});
+    const std::int64_t log_slots = state.log.empty() ? 0 : state.log.shape(0);
     {
         // Each token reads and writes all of S twice: 16 heads x 128 x 128 x 4 B = 1 MiB, x 4.
         BIBBITY_TRACE("dnet.recurrence", 4 * T * H * Dk * Dv * 4);
-        for (std::int64_t t = 0; t < T; ++t) {
-            for (std::int64_t h = 0; h < H; ++h) {
-                float* S = state.s.data() + h * Dk * Dv;
-                const float* kt = k.data() + (t * H + h) * Dk;
-                const float* qt = q.data() + (t * H + h) * Dk;
-                const float* vt = v.data() + (t * H + h) * Dv;
-                const float dec = decay.data()[t * H + h];
-                const float bt = beta.data()[t * H + h];
-                if (!state.log.empty()) {
+        auto run_head = [&](int h) {
+            float* S = state.s.data() + h * Dk * Dv;
+            float* rc = recall.data() + h * Dv;
+            for (std::int64_t t = 0; t < T; ++t) {
+                const std::int64_t th = t * H + h;
+                const float* kt = k.data() + th * Dk;
+                const float* qt = q.data() + th * Dk;
+                const float* vt = v.data() + th * Dv;
+                const float dec = decay.data()[th];
+                const float bt = beta.data()[th];
+                if (log_slots > 0) {
                     // Record this token's inputs for replay: (k, v, decay, beta).
-                    const std::int64_t slot = (state.logged + t) % state.log.shape(0);
+                    const std::int64_t slot = (state.logged + t) % log_slots;
                     float* e = state.log.data() + (slot * H + h) * (Dk + Dv + 2);
                     std::copy_n(kt, Dk, e);
                     std::copy_n(vt, Dv, e + Dk);
                     e[Dk + Dv] = dec;
                     e[Dk + Dv + 1] = bt;
                 }
-                float* rc = recall.data();
-                std::fill_n(rc, Dv, 0.0f);
-                for (std::int64_t i = 0; i < Dk; ++i) {
-                    float* row = S + i * Dv;
-                    for (std::int64_t j = 0; j < Dv; ++j) {
-                        row[j] *= dec;
-                        rc[j] += row[j] * kt[i];
-                    }
-                }
-                for (std::int64_t j = 0; j < Dv; ++j) {
-                    rc[j] = (vt[j] - rc[j]) * bt;  // now delta
-                }
-                float* ot = o.data() + (t * H + h) * Dv;
-                for (std::int64_t i = 0; i < Dk; ++i) {
-                    float* row = S + i * Dv;
-                    for (std::int64_t j = 0; j < Dv; ++j) {
-                        row[j] += kt[i] * rc[j];
-                        ot[j] += row[j] * qt[i];
-                    }
-                }
+                delta_rule_step(S, kt, vt, dec, bt, qt, o.data() + th * Dv, rc, Dk, Dv);
             }
-        }
+        };
+        sched::pool().run(static_cast<int>(H), run_head);
         state.logged += T;
     }
 

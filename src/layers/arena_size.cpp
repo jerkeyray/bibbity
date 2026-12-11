@@ -22,7 +22,7 @@ std::int64_t layer_arena_floats(const ModelConfig& c, std::int64_t T, std::int64
     const std::int64_t HV = c.lin_v_heads * c.lin_v_dim;
     const std::int64_t HK = c.lin_k_heads * c.lin_k_dim;
     const std::int64_t dnet =
-        2 * (c.conv_kernel - 1 + T) * C + T * (2 * HK + 3 * HV + 2 * c.lin_v_heads) + c.lin_v_dim;
+        2 * (c.conv_kernel - 1 + T) * C + T * (2 * HK + 3 * HV + 2 * c.lin_v_heads) + HV;
     return std::max({ffn, attn, dnet}) + kSlack;
 }
 

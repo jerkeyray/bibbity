@@ -197,7 +197,7 @@ void replay_heads(ModelState& s, const HeadMask& replay, std::int64_t tokens, bo
                 const float* vt = e.data() + Dk;
                 const float dec = e[static_cast<std::size_t>(Dk + Dv)];
                 const float bt = e[static_cast<std::size_t>(Dk + Dv + 1)];
-                layers::delta_rule_update(S, kt, vt, dec, bt, rc.data(), Dk, Dv);
+                layers::delta_rule_step(S, kt, vt, dec, bt, nullptr, nullptr, rc.data(), Dk, Dv);
             }
         }
     }

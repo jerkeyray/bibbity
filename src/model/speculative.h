@@ -215,7 +215,9 @@ class SpeculativeDecoder {
     std::vector<std::int32_t> draft_;
     std::vector<std::int32_t> guess_;
     std::vector<std::int32_t> chunk_;
-    std::vector<float> rc_;
+    // DeltaNet layers and per-(layer, head) scratch for the replay dispatch.
+    std::vector<std::size_t> replay_layers_;
+    Tensor replay_recall_;
     SpecStats stats_;
 };
 

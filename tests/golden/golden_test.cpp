@@ -41,6 +41,7 @@
 #include "ops/ops.h"
 #include "research/lossy_checkpoint.h"
 #include "runtime/arena.h"
+#include "sched/thread_pool.h"
 #include "state/prefix_cache.h"
 #include "state/state.h"
 #include "test_paths.h"
@@ -537,6 +538,45 @@ TEST(E2E, PrefixCacheSimulationMatchesReal) {
     }
 }
 
+TEST(Layers, DeltaNetIsExactAcrossThreadCounts) {
+    BIBBITY_GOLDEN_SETUP(std::string("short_chat"), m);
+    const ModelConfig& c = m->cfg;
+    const Tensor in = Golden("short_chat").load("layer_00.mixer_in");
+    const std::int64_t T = in.shape(0);
+    ASSERT_GT(T, 1);
+    ASSERT_EQ(c.layers.front(), LayerType::DeltaNet);
+
+    ModelState serial = make_state(c, T);
+    ModelState parallel = make_state(c, T);
+    enable_recurrence_log(serial, T - 1);  // exercise ring wraparound
+    enable_recurrence_log(parallel, T - 1);
+    Tensor serial_out({T, c.hidden});
+    Tensor parallel_out({T, c.hidden});
+    Arena arena(layers::layer_arena_floats(c, T, T));
+    const DeltaNetWeights& w = m->w.layers.front().delta;
+
+    const int saved_threads = sched::pool().size();
+    sched::set_threads(1);
+    layers::deltanet_forward(w, c, in.view(), serial.delta.front(), serial_out.view(), arena);
+    sched::set_threads(10);
+    layers::deltanet_forward(w, c, in.view(), parallel.delta.front(), parallel_out.view(), arena);
+    sched::set_threads(saved_threads);
+
+    const DeltaNetState& a = serial.delta.front();
+    const DeltaNetState& b = parallel.delta.front();
+    const auto same_bits = [](const Tensor& x, const Tensor& y) {
+        const auto bytes = static_cast<std::size_t>(x.numel()) * sizeof(float);
+        return x.numel() == y.numel() && std::memcmp(x.data(), y.data(), bytes) == 0;
+    };
+    EXPECT_TRUE(same_bits(serial_out, parallel_out)) << "layer output";
+    EXPECT_TRUE(same_bits(a.s, b.s)) << "recurrent state";
+    EXPECT_TRUE(same_bits(a.conv, b.conv)) << "convolution state";
+    EXPECT_TRUE(same_bits(a.log, b.log)) << "recurrence log";
+    EXPECT_TRUE(same_bits(a.conv_log, b.conv_log)) << "convolution log";
+    EXPECT_EQ(a.logged, T);
+    EXPECT_EQ(b.logged, T);
+}
+
 // Replaying a head's logged recurrence inputs from zero rebuilds its state. When the log
 // reaches back to position 0, that's the same updates in the same order as the layer ran,
 // so every one of the 288 head states must come back bit for bit. Also checks that the log
@@ -987,6 +1027,7 @@ TEST(E2E, Long4k) {
         GTEST_SKIP() << "set BIBBITY_GOLDEN_4K=1 (~1 min in release)";
     e2e_test("long_4k");
 }
+
 
 }  // namespace
 }  // namespace bibbity

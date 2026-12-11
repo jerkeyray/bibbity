@@ -8,6 +8,7 @@
 #include "model/mtp.h"
 #include "ops/ops.h"
 #include "runtime/check.h"
+#include "sched/thread_pool.h"
 
 namespace bibbity {
 
@@ -90,11 +91,19 @@ SpeculativeDecoder::SpeculativeDecoder(const ModelWeights& w, const ModelConfig&
       ws_(make_workspace(c, kDefaultChunk, max_context)),
       logits_({c.vocab}),
       verify_({max_draft + 1, c.vocab}),
-      redo_({max_draft + 1, c.vocab}),
-      rc_(static_cast<std::size_t>(c.lin_v_dim)) {
+      redo_({max_draft + 1, c.vocab}) {
     BIBBITY_CHECK(max_draft >= 1 && max_draft + 1 <= ops::kSmallBatchMax,
                   "SpeculativeDecoder: max_draft must be 1 to kSmallBatchMax - 1");
-    if (rollback_ == Rollback::Replay) enable_recurrence_log(state_, max_draft + 1);
+    if (rollback_ == Rollback::Replay) {
+        enable_recurrence_log(state_, max_draft + 1);
+        for (std::size_t l = 0; l < state_.delta.size(); ++l) {
+            if (!state_.delta[l].s.empty()) replay_layers_.push_back(l);
+        }
+        if (!replay_layers_.empty()) {
+            const auto n = static_cast<std::int64_t>(replay_layers_.size());
+            replay_recall_ = Tensor({n, c.lin_v_heads, c.lin_v_dim});
+        }
+    }
     snapshot_into(state_, snap_);  // allocate the snapshot buffers once
     draft_vocab_ = std::min(kDefaultDraftVocab, c.vocab);
     p_lookup_.fill(0.5);
@@ -454,23 +463,32 @@ void SpeculativeDecoder::roll_back(std::span<const std::int32_t> chunk, std::int
                        redo_.view().slice(0, keep));
         return;
     }
-    for (std::size_t l = 0; l < state_.delta.size(); ++l) {
+    const std::int64_t H = c_.lin_v_heads;
+    const std::int64_t Dk = c_.lin_k_dim;
+    const std::int64_t Dv = c_.lin_v_dim;
+    const std::int64_t W = Dk + Dv + 2;
+    // Restore one head and replay its kept tokens while the restored state is hot.
+    auto replay_head = [&](int task) {
+        const std::size_t l = replay_layers_[static_cast<std::size_t>(task / H)];
+        const std::int64_t h = task % H;
         DeltaNetState& d = state_.delta[l];
-        if (d.s.empty()) continue;
         const DeltaNetState& base = snap_.delta[l];
-        std::copy_n(base.s.data(), base.s.numel(), d.s.data());
-        const std::int64_t H = d.s.shape(0);
-        const std::int64_t Dk = d.s.shape(1);
-        const std::int64_t Dv = d.s.shape(2);
-        const std::int64_t W = Dk + Dv + 2;
+        const std::int64_t offset = h * Dk * Dv;
+        float* S = d.s.data() + offset;
+        float* rc = replay_recall_.data() + task * Dv;
+        std::copy_n(base.s.data() + offset, Dk * Dv, S);
         const std::int64_t R = d.log.shape(0);
         for (std::int64_t t = snap_logged_; t < snap_logged_ + keep; ++t) {
-            for (std::int64_t h = 0; h < H; ++h) {
-                const float* e = d.log.data() + ((t % R) * H + h) * W;
-                layers::delta_rule_update(d.s.data() + h * Dk * Dv, e, e + Dk, e[Dk + Dv],
-                                          e[Dk + Dv + 1], rc_.data(), Dk, Dv);
-            }
+            const float* e = d.log.data() + ((t % R) * H + h) * W;
+            layers::delta_rule_step(S, e, e + Dk, e[Dk + Dv], e[Dk + Dv + 1],
+                                    nullptr, nullptr, rc, Dk, Dv);
         }
+    };
+    sched::pool().run(static_cast<int>(replay_layers_.size() * H), replay_head);
+    for (std::size_t l : replay_layers_) {
+        DeltaNetState& d = state_.delta[l];
+        const DeltaNetState& base = snap_.delta[l];
+        const std::int64_t R = d.conv_log.shape(0);
         // Conv state: the last K-1 rows of [snapshot's K-1 rows ; the kept tokens' inputs].
         const std::int64_t rows = d.conv.shape(0);
         const std::int64_t C = d.conv.shape(1);
