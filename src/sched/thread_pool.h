@@ -98,10 +98,12 @@ ThreadPool& pool();
 // progress. For benches and the CLI's --threads.
 void set_threads(int n);
 
-// How long an idle worker spins before it sleeps: BIBBITY_SPIN_US if set, else 2000 us.
+// How long an idle worker spins before it sleeps: BIBBITY_SPIN_US if set, else 50 us.
 std::int64_t spin_us();
 
-// BIBBITY_THREADS if set, else the hardware thread count.
+// BIBBITY_THREADS if set, else every core but two (hw.ncpu - 2): decode is bandwidth-bound
+// and the E cores add bandwidth (docs/machine-profile.md: 82 GB/s on the P cores, 129 on all
+// 10), but a pool on every core is preempted by whatever else runs.
 int default_threads();
 
 }  // namespace bibbity::sched

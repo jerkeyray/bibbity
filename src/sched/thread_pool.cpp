@@ -30,8 +30,13 @@ constexpr std::uint32_t gen_of(std::uint64_t w) { return static_cast<std::uint32
 constexpr int n_of(std::uint64_t w) { return static_cast<int>((w >> 16) & 0xFFFF); }
 constexpr int idx_of(std::uint64_t w) { return static_cast<int>(w & 0xFFFF); }
 
-// Idle spin duration unless BIBBITY_SPIN_US is set.
-constexpr std::int64_t kDefaultSpinUs = 2000;
+// How long an idle worker spins before sleeping, by default. Long enough to cover the short
+// gaps between the GEMVs of a decode step, short enough that workers give their cores back
+// during longer stretches. A worker that never stops spinning never yields its core, so any
+// other process can only run by preempting a worker mid-task, and the whole job then waits
+// for it: with 10 threads, a 2 ms spin decoded at 46.8 tok/s and 50 us at 60.9
+// (docs/notes/decode-accounting.md).
+constexpr std::int64_t kDefaultSpinUs = 50;
 
 using Clock = std::chrono::steady_clock;
 
@@ -192,8 +197,11 @@ int default_threads() {
         const auto n = std::strtol(env, nullptr, 10);
         if (n >= 1) return static_cast<int>(std::min(n, 256L));
     }
+    // Leave two cores for the rest of the machine. Using all of them is fastest for a few
+    // seconds on idle cores, then background work takes cores back mid-task: 10 threads
+    // swung between 34 and 52 tok/s over a minute, 8 held 56-58.
     const unsigned hw = std::thread::hardware_concurrency();
-    return hw == 0 ? 1 : static_cast<int>(hw);
+    return hw <= 2 ? 1 : static_cast<int>(hw) - 2;
 }
 
 ThreadPool& pool() {
