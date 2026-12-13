@@ -1,6 +1,8 @@
 # Notes
 
-What each part of the engine taught, roughly in the order it was built. Each file is short bullets of findings with the measurement behind them.
+Start with [decode accounting](decode-accounting.md) for the current performance measurements, [prefix caching](prefix-caching.md) for the cost of saving recurrent state, or [speculative decoding](speculative-decoding.md) for how to undo a rejected draft.
+
+The notes below follow the engine from basic operations to end-to-end experiments. Earlier measurements describe the implementation at each stage.
 
 **Foundations**
 
@@ -16,10 +18,11 @@ What each part of the engine taught, roughly in the order it was built. Each fil
 
 8. [The GEMV and the thread pool](gemv.md): decode from 3 to 25 tok/s
 9. [bf16 weights](bf16-weights.md): half the bytes, bit-identical results
-10. [Attention at long context](attention.md): grouped, blocked, threaded; decode barely slows with context
+10. [Attention at long context](attention.md): how four query heads share one cache read
+11. [Where a decode step goes](decode-accounting.md): how thread count and idle spin affect throughput
 
 **Research on the hybrid**
 
-11. [Chat](chat.md): one snapshot per turn
-12. [Prefix caching for a hybrid model](prefix-caching.md): where to checkpoint DeltaNet state, what to evict, lossy checkpoints
-13. [Speculative decoding with state rollback](speculative-decoding.md): replaying the delta rule, MTP drafts, a cost model
+12. [Chat](chat.md): one snapshot per turn
+13. [Prefix caching for a hybrid model](prefix-caching.md): where to checkpoint DeltaNet state, what to evict, lossy checkpoints
+14. [Speculative decoding with state rollback](speculative-decoding.md): replaying the delta rule, MTP drafts, a cost model

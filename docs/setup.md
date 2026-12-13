@@ -60,11 +60,20 @@ The script renders the conversation with the chat template and streams text; the
 ```bash
 ./build/release/bench/bibbity_bench --benchmark_filter=Gemv          # GEMV per weight shape vs Accelerate
 ./build/release/bibbity bench-decode models/Qwen3.5-0.8B 64 2048 8192   # decode tok/s vs context
+./build/release/bibbity profile-decode models/Qwen3.5-0.8B --steps 256    # where a decode step goes: ops, pool, stragglers
+./build/release/bibbity profile-decode models/Qwen3.5-0.8B --seconds 60   # sustained tok/s, 5 s windows
+scripts/decode_sweep.sh 3 10 "BIBBITY_THREADS=7" "" "BIBBITY_THREADS=9"     # pool settings, interleaved runs
 ./build/release/bibbity memory models/Qwen3.5-0.8B                      # KV cache vs DeltaNet state bytes
 ./build/release/bibbity load models/Qwen3.5-0.8B --willneed             # load time, page faults
 ```
 
-Benchmark rate counters such as `pct_all=72/s` mean 72% of the ceiling. Measure plugged in, under `caffeinate -i`.
+**For throughput**, plug in, check `sysctl -n vm.loadavg` and run one benchmark at a time under `caffeinate -i`. Use `profile-decode --ctx 64 --seconds 30` with the model directory before the flags. Discard the first five-second window and take the median of the remaining windows. Repeat three times and report the median run. The final window can be partial. `bench-decode` samples eight steps and is useful for quick checks.
+
+**For a breakdown**, omit `--seconds`. The profiler warms up, then starts clean and instrumented passes from the same token and fresh state. It compares median step times and uses instrumented means for additive totals. Both `--ctx` and `--steps` accept positive integers capped at 65,536. Sustained runs ignore `--steps` and rewind the KV length every 256 steps. These are synthetic contexts with zero-filled history.
+
+**For a sweep**, pass an odd number of repetitions so the median row represents one real run. Each quoted argument supplies environment overrides. An empty string inherits the environment, so unset existing overrides first. `SWEEP_ARGS="--ctx 2048 --steps 128"` changes the workload. Sustained output lacks the required counters.
+
+See [decode accounting](notes/decode-accounting.md) for how to read the counters. Microbenchmark rates such as `pct_all=72/s` mean 72% of the measured ceiling.
 
 ## Prefix-cache experiments
 
@@ -82,13 +91,26 @@ They take a file of token ids (one per line), e.g. `golden/long_4k/tokens.npy` w
 ./build/release/bibbity spec-bench models/Qwen3.5-0.8B /tmp/ids.txt 128 3 # greedy vs lookup / MTP drafts, 3 paired runs
 ```
 
-The prompt is a token-id file as for `generate`. Prompt lookup helps when the answer repeats the prompt (editing, quoting, code changes).
+To reproduce the [three-prompt comparison](notes/speculative-decoding.md), tokenize `tools/prompts/spec/edit.txt`, `tools/prompts/code.txt` and `tools/prompts/spec/chat.txt` with the [generate command](#generate). They contain 143, 36 and 30 tokens after templating. For prefill use `tools/prompts/long_context.txt` and `tools/prompts/long_4k.txt` (634 and 3,932 tokens) with `generate` and one output token.
+
+For each workload, run the following pair three times, reversing the order in the second repetition. Leave four seconds between processes. Use `spec-bench ... 128 1` for individual repetitions so the pool settings stay interleaved. Check the final column of every row for output agreement.
+
+```bash
+unset BIBBITY_THREADS BIBBITY_SPIN_US BIBBITY_TASKS_PER_THREAD BIBBITY_WEIGHTS
+bin=./build/release/bibbity
+model=models/Qwen3.5-0.8B
+BIBBITY_THREADS=10 BIBBITY_SPIN_US=2000 caffeinate -i "$bin" spec-bench "$model" /tmp/ids.txt 128 1
+sleep 4
+caffeinate -i "$bin" spec-bench "$model" /tmp/ids.txt 128 1
+```
 
 ## Environment
 
 | Variable | Effect |
 | --- | --- |
-| `BIBBITY_THREADS` | thread pool size (default: every core) |
+| `BIBBITY_THREADS` | total threads including the caller, default `max(1, hw.ncpu − 2)`, override capped at 256 |
+| `BIBBITY_SPIN_US` | idle spin in microseconds, default 50, maximum 1,000,000. Workers check the deadline every 1,024 polls |
+| `BIBBITY_TASKS_PER_THREAD` | target tasks per thread for single-token GEMV, default 4, maximum 128. Intended for profiling |
 | `BIBBITY_WEIGHTS=f32` | widen weights to fp32 at load instead of reading bf16 from the mmap |
 | `BIBBITY_MODEL_DIR` | model path for the tests |
 

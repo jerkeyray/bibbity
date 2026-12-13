@@ -2,8 +2,22 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/spec-speedup-dark.svg">
-  <img alt="Speedup over greedy per prompt for each drafter" src="../images/spec-speedup-light.svg">
+  <img alt="Paired median speedups over greedy with eight threads. Combined drafting reached 2.34× on editing, 1.48× on code and 1.35× on chat." src="../images/spec-speedup-light.svg">
 </picture>
+
+## Current results
+
+Each entry is a median of three runs with greedy timed immediately before each variant. The two pool settings were interleaved. The prompts are a [spelling correction](../../tools/prompts/spec/edit.txt), a [C++ function](../../tools/prompts/code.txt) and a [refrigerator explanation](../../tools/prompts/spec/chat.txt). Each run generated up to 128 tokens. All 162 speculative comparisons matched greedy.
+
+| Prompt | Combined, 10 threads / 2 ms | Combined, 8 threads / 50 µs | One 32K MTP guess, 8 threads |
+| --- | ---: | ---: | ---: |
+| Edit | 2.37× | 2.34× | 1.77× |
+| Code | 1.46× | 1.48× | 1.53× |
+| Chat | 1.36× | 1.35× | 1.42× |
+
+The combined policy adapts the draft length up to seven tokens. The two MTP-only rows in the chart fix it at one to isolate vocabulary size. Each speedup uses the corresponding pool’s greedy baseline. A smaller ratio can still mean higher throughput if greedy got faster. [Reproduction commands](../setup.md#speculative-decoding)
+
+## Design and earlier experiments
 
 - **The problem:** speculative decoding checks k guessed tokens in one forward pass and keeps the ones the model agrees with. A transformer undoes the rest by trimming its KV cache. A DeltaNet layer has already folded every guessed token into its state, and that can't be trimmed.
 - **Exact by construction:** if the k + 1 checked tokens get exactly the arithmetic of k + 1 decode steps, the output equals greedy decoding bit for bit. Every op in a chunk is already per token (norms, conv, the recurrence, residuals; masked attention adds exact zeros) except the weight multiplies. So verification uses a small-batch GEMV that reads each weight row once for all tokens but sums each token in the GEMV's own order. Tested: same tokens as greedy, and the same final state, every DeltaNet matrix, conv row and KV entry.
@@ -25,7 +39,7 @@
 - **Cutting the draft's vocabulary:** as in FR-Spec, restrict the drafter to frequent tokens and verify against the full vocabulary. Scoring only the first 32K token ids (plus the end-of-turn token) reads an eighth of the output layer, so an MTP draft token costs 1.4 ms instead of 6. Byte-level BPE gives the frequent tokens the low ids, so the right answer is usually in range, and the first N rows of the embedding are one contiguous block: no copy, no id map. Acceptance drops a few points (chat 62 to 54%, a long-document question 72 to 69%) but one-token MTP drafts go from 1.15 to 1.6x to 1.4 to 1.8x. 16K, 32K and 64K are within run-to-run noise of each other. Output is unchanged.
 - **Picking between two drafters:** once MTP drafts were cheap, "prompt lookup when it finds a match" became the wrong rule. A lookup match on ordinary text is right 20 to 30% of the time and took the verify slot from an MTP guess that's right ~70% of the time. Choosing whichever the cost model expects to give more tokens per millisecond keeps lookup's big wins on edits (2.2 to 2.6x) and matches MTP alone elsewhere.
 - **Measuring on a machine that drifts:** this laptop's speed moves by tens of percent over minutes as it heats up. Timing greedy once and comparing every later run to it gave ±15% noise between identical runs. Timing greedy right before each speculative run and taking the median of three such pairs brought it to about ±0.05.
-- **Where it ends up:** prompt lookup and the 32K MTP draft, with the cost model choosing each step, are 1.28 to 1.44x faster than greedy on chat, code and a long-document question, and 2.2x on an edit, output identical. Each extra verified token still costs ~6 ms against a 1.4 ms draft, so on ordinary text the best draft is one token; a cheaper verify is what would make longer drafts pay.
+- **Earlier six-prompt sweep with the previous pool:** prompt lookup and the 32K MTP draft, with the cost model choosing each step, are 1.28 to 1.44x faster than greedy on chat, code and a long-document question, and 2.2x on an edit, output identical. Each extra verified token still costs ~6 ms against a 1.4 ms draft, so on ordinary text the best draft is one token; a cheaper verify is what would make longer drafts pay.
 - **Open: rollback by inverting the update.** Each delta-rule step multiplies the state by α(I − β k kᵀ) and adds β v kᵀ. With a normalized k and β < 1 that matrix is invertible, so the state could be stepped backwards with no snapshot and no log. But the inverse divides by α and scales one direction by 1 / (1 − β), so fp32 rounding grows wherever the decay is strong or β is close to 1. Whether that is accurate enough to keep output identical to greedy is untested.
 
 ## Related work

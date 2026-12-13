@@ -18,17 +18,16 @@ import numpy as np  # noqa: E402
 
 OUT = Path(__file__).resolve().parent.parent / "docs" / "images"
 
-# Categorical slots in a fixed order, stepped per theme (checked for
-# colour-vision deficiency separation against each surface).
+# Stable series order across themes.
 THEMES = {
     "light": {
-        "series": ["#257de0", "#f47230", "#00b894", "#f2a600"],
+        "series": ["#08695e", "#a74419", "#295daf", "#6753a1"],
         "text": "#1f2328",
         "muted": "#59636e",
         "grid": "#d1d9e0",
     },
     "dark": {
-        "series": ["#338ced", "#e76624", "#00a888", "#d28e05"],
+        "series": ["#5ce0c0", "#ffa572", "#8abaff", "#c6afff"],
         "text": "#e6edf3",
         "muted": "#9198a1",
         "grid": "#30363d",
@@ -42,12 +41,12 @@ def style(ax, t, ygrid=True):
     ax.spines["bottom"].set_color(t["grid"])
     ax.tick_params(colors=t["muted"], length=0, labelsize=10)
     if ygrid:
-        ax.yaxis.grid(True, color=t["grid"], linewidth=0.8)
+        ax.yaxis.grid(True, color=t["grid"], linewidth=0.6, linestyle=(0, (3, 4)))
     ax.set_axisbelow(True)
 
 
 def figure(t, w=8.0, h=3.6):
-    fig, ax = plt.subplots(figsize=(w, h))
+    fig, ax = plt.subplots(figsize=(w + 0.8, h + 0.4))
     fig.patch.set_alpha(0)
     ax.patch.set_alpha(0)
     style(ax, t)
@@ -55,14 +54,16 @@ def figure(t, w=8.0, h=3.6):
 
 
 def title(fig, ax, t, main, sub):
-    ax.set_title(main, loc="left", color=t["text"], fontsize=13, pad=26, fontweight="bold")
+    ax.set_title(main, loc="left", color=t["text"], fontsize=15, pad=29, fontweight="bold")
     ax.text(0, 1.04, sub, transform=ax.transAxes, color=t["muted"], fontsize=10)
 
 
 def save(fig, name, theme):
     OUT.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
-    fig.savefig(OUT / f"{name}-{theme}.svg", transparent=True, metadata={"Date": None})
+    fig.tight_layout(pad=1.4)
+    path = OUT / f"{name}-{theme}.svg"
+    fig.savefig(path, transparent=True, metadata={"Date": None, "Title": fig.axes[0].get_title(loc="left")})
+    path.write_text("".join(line.rstrip() + "\n" for line in path.read_text().splitlines()))
     plt.close(fig)
 
 
@@ -76,7 +77,7 @@ def legend(ax, t, **kw):
 # interleaved; before/after the grouped, blocked, threaded attention.
 CTX = [64, 2048, 8192, 16384]
 DECODE_BEFORE = [60.6, 43.2, 26.8, 16.6]
-DECODE_NOW = [60.0, 58.8, 52.4, 45.4]
+DECODE_GROUPED = [60.0, 58.8, 52.4, 45.4]
 
 
 def decode_vs_context(theme, t):
@@ -84,9 +85,9 @@ def decode_vs_context(theme, t):
     x = np.arange(len(CTX))
     ax.plot(x, DECODE_BEFORE, color=t["series"][1], lw=2, marker="o", ms=7,
             label="naive attention (one pass per query head)")
-    ax.plot(x, DECODE_NOW, color=t["series"][0], lw=2, marker="o", ms=7,
+    ax.plot(x, DECODE_GROUPED, color=t["series"][0], lw=2, marker="o", ms=7,
             label="grouped, blocked, threaded attention")
-    for i, (b, n) in enumerate(zip(DECODE_BEFORE, DECODE_NOW)):
+    for i, (b, n) in enumerate(zip(DECODE_BEFORE, DECODE_GROUPED)):
         ax.annotate(f"{n:.0f}", (i, n), textcoords="offset points", xytext=(0, 8),
                     ha="center", color=t["text"], fontsize=10)
         if i > 0:
@@ -97,9 +98,40 @@ def decode_vs_context(theme, t):
     ax.set_ylim(0, 75)
     ax.set_ylabel("decode tok/s", color=t["muted"], fontsize=10)
     legend(ax, t, loc="lower left")
-    title(fig, ax, t, "Decode barely slows with context",
-          "best of 3 per point; 18 of 24 layers keep a fixed-size state, only 6 attention layers grow")
+    title(fig, ax, t, "Grouped attention recovers 28.8 tokens/s at 16K",
+          "Historical kernel comparison  ·  10 threads  ·  best of three 8-step runs")
     save(fig, "decode-vs-context", theme)
+
+
+# Median of the last five windows in each 30-second run. Columns are runs.
+SUSTAINED = {
+    "10 threads  /  2 ms": [[56.9, 61.1, 63.3], [52.7, 60.5, 59.1], [50.2, 53.6, 53.2], [44.1, 46.5, 46.2]],
+    "8 threads  /  50 µs": [[65.3, 63.3, 66.5], [62.7, 63.1, 62.9], [54.2, 55.0, 54.8], [44.8, 46.8, 46.6]],
+}
+
+
+def sustained_decode(theme, t):
+    fig, ax = figure(t, h=3.8)
+    x = np.arange(len(CTX))
+    for i, (name, runs) in enumerate(SUSTAINED.items()):
+        color = t["series"][1 - i]
+        centers = x + (i - 0.5) * 0.32
+        for j, (pos, values) in enumerate(zip(centers, runs)):
+            mid = np.median(values)
+            ax.vlines(pos, min(values), max(values), lw=2, color=color)
+            ax.scatter([pos] * 3, values, marker="os"[i], color=color, s=36, zorder=3,
+                       label=name if j == 0 else None)
+            ax.annotate(f"{mid:.1f}", (pos, max(values)), xytext=(0, 9),
+                        textcoords="offset points", ha="center", color=color, weight="bold")
+    ax.set_xticks(x, ["64", "2,048", "8,192", "16,384"])
+    ax.set_xlim(-0.5, 3.5)
+    ax.set_ylim(39, 73)
+    ax.set_ylabel("Decode tokens/s", color=t["muted"])
+    ax.set_xlabel("Starting context (tokens)", color=t["muted"], labelpad=7)
+    legend(ax, t, loc="upper right", ncol=2, handletextpad=0.3, columnspacing=1)
+    title(fig, ax, t, "Sustained decode on the Apple M5",
+          "Three 30-second runs per setting  ·  points show individual runs  ·  labels show medians")
+    save(fig, "sustained-decode", theme)
 
 
 # --- Decode speed, one optimization at a time --------------------------------
@@ -129,8 +161,8 @@ def decode_history(theme, t):
     ax.set_xticks(x, [s[0] for s in STEPS], fontsize=9)
     ax.set_ylim(0, 75)
     ax.set_ylabel("decode tok/s, context 64", color=t["muted"], fontsize=10)
-    title(fig, ax, t, "Decode, one change at a time",
-          "% = bytes of weights read per second over the measured 129 GB/s")
+    title(fig, ax, t, "How decode reached 60 tokens/s",
+          "Historical short runs  ·  percentages use weight reads only, relative to 129 GB/s")
     save(fig, "decode-history", theme)
 
 
@@ -148,24 +180,24 @@ UNLIMITED = 32  # 51 checkpoints, ~1 GB
 
 
 def prefix_eviction(theme, t):
-    fig, ax = figure(t)
+    fig, ax = figure(t, h=3.9)
     x = np.arange(len(BUDGET))
-    colors = {"LRU": t["series"][1], "LFU": t["series"][3], "utility": t["series"][0]}
-    labels = {"utility": "utility: tokens saved × uses ÷ age"}
-    for name in ("LRU", "LFU", "utility"):
+    for name, index, marker in [("LRU", 1, "s"), ("LFU", 3, "^"), ("utility", 0, "o")]:
         mean = np.mean(EVICT[name], axis=0)
-        ax.plot(x, mean, color=colors[name], lw=2, marker="o", ms=7,
-                label=labels.get(name, name), zorder=3 if name == "utility" else 2)
-    ax.axhline(UNLIMITED, color=t["muted"], lw=1)
-    ax.text(len(BUDGET) - 1, UNLIMITED - 6, "unlimited cache (51 checkpoints, ~1 GB): 32%",
-            ha="right", color=t["muted"], fontsize=9)
+        ax.plot(x, mean, color=t["series"][index], lw=2.8 if name == "utility" else 1.6,
+                marker=marker, ms=7, label=name, zorder=3)
+    value = np.mean(EVICT["utility"], axis=0)[3]
+    ax.annotate(f"{value:.1f}%", (3, value), xytext=(-16, -13), textcoords="offset points",
+                color=t["series"][0], weight="bold", ha="right")
+    ax.axhline(UNLIMITED, color=t["muted"], lw=1, ls="--")
+    ax.text(0, UNLIMITED - 5, "Unlimited checkpoints   32%", color=t["muted"], fontsize=10)
     ax.set_xticks(x, [f"{b}\n{b * 20.2:.0f} MB" for b in BUDGET])
-    ax.set_xlabel("checkpoints kept", color=t["muted"], fontsize=10)
-    ax.set_ylim(0, 100)
-    ax.set_ylabel("% of prompt tokens computed", color=t["muted"], fontsize=10)
-    legend(ax, t, loc="upper right")
-    title(fig, ax, t, "Eviction under a memory budget (lower is better)",
-          "48 mixed requests, mean of 3 orderings; no cache = 100%")
+    ax.set_xlabel("Checkpoint budget (excludes KV)", color=t["muted"], labelpad=7)
+    ax.set_ylim(20, 100)
+    ax.set_ylabel("Prompt tokens computed (%)", color=t["muted"])
+    legend(ax, t, loc="upper right", ncol=3)
+    title(fig, ax, t, "Utility eviction saves the most prompt work",
+          "48 requests  ·  mean of three orderings  ·  lower is better")
     save(fig, "prefix-eviction", theme)
 
 
@@ -196,42 +228,72 @@ def prefix_placement(theme, t):
     ax.set_ylabel("tokens saved per MB stored", color=t["muted"], fontsize=10)
     legend(ax, t, loc="upper left")
     title(fig, ax, t, "Where to checkpoint DeltaNet state (higher is better)",
-          "MB stored = KV + checkpoints; a fixed grid misses the point where requests branch")
+          "Storage includes KV and checkpoints  ·  12 requests or six chat turns")
     save(fig, "prefix-placement", theme)
 
 
 # --- Speculative decoding: speedup per prompt --------------------------------
 # Median of 3 paired runs (greedy timed right before each speculative run),
 # replay rollback, output identical to greedy in every run.
-PROMPTS = ["edit", "long-document\nquestion", "code", "chat", "story", "opinion"]
+# Lookup and combined drafting adapt up to seven tokens. Both MTP rows use k=1.
+PROMPTS = ["Edit", "Code", "Chat"]
 SPEC = {
-    "prompt lookup": [2.10, 1.12, 1.14, 0.97, 0.96, 1.02],
-    "MTP, full vocabulary": [1.48, 1.25, 1.17, 1.17, 1.19, 1.17],
-    "MTP, first 32K ids": [1.56, 1.43, 1.41, 1.32, 1.36, 1.30],
-    "both, cost model picks": [2.17, 1.41, 1.44, 1.33, 1.34, 1.28],
+    "Prompt lookup": [2.12, 1.11, 1.00],
+    "MTP, full vocab": [1.50, 1.22, 1.20],
+    "MTP, first 32K IDs": [1.77, 1.53, 1.42],
+    "Cost model": [2.34, 1.48, 1.35],
 }
 
 
 def spec_speedup(theme, t):
-    fig, ax = figure(t, w=8.6, h=4.2)
-    x = np.arange(len(PROMPTS))
-    w = 0.2
-    for i, (name, vals) in enumerate(SPEC.items()):
-        bars = ax.bar(x + (i - 1.5) * w, vals, width=w - 0.03, color=t["series"][i], label=name)
-        if i == 3:
-            for b, v in zip(bars, vals):
-                ax.annotate(f"{v:.2f}×", (b.get_x() + b.get_width() / 2, v),
-                            textcoords="offset points", xytext=(0, 3), ha="center",
-                            color=t["text"], fontsize=8.5)
-    ax.axhline(1.0, color=t["text"], lw=1)
-    ax.set_xticks(x, PROMPTS)
-    ax.set_ylim(0, 2.5)
-    ax.set_ylabel("speedup over greedy (1.0 = greedy)", color=t["muted"], fontsize=10)
-    legend(ax, t, loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=4,
-           handlelength=1.2, columnspacing=1.2)
-    title(fig, ax, t, "Speculative decoding, output identical to greedy",
-          "drafts verified in one pass; rejected tokens rolled back by replaying the delta rule")
+    fig, ax = figure(t, h=3.1)
+    ax.axis("off")
+    ax.set_xlim(-1.2, len(PROMPTS))
+    ax.set_ylim(len(SPEC), -0.87)
+    for col, prompt in enumerate(PROMPTS):
+        ax.text(col + 0.5, -0.34, prompt, color=t["muted"], ha="center", va="center")
+    for row, (label, values) in enumerate(SPEC.items()):
+        weight = "bold" if row == len(SPEC) - 1 else "normal"
+        ax.text(-0.12, row + 0.5, label, color=t["text"], va="center", ha="right", weight=weight)
+        for col, v in enumerate(values):
+            color = t["series"][0 if v >= 1 else 1]
+            intensity = min(0.42, 0.07 + abs(v - 1) * 0.47)
+            ax.add_patch(plt.Rectangle((col + 0.02, row + 0.03), 0.96, 0.94,
+                                       facecolor=color, alpha=intensity))
+            ax.text(col + 0.5, row + 0.5, f"{v:.2f}×", color=t["text"],
+                    ha="center", va="center", fontsize=11, weight=weight)
+    title(fig, ax, t, "Speculative decoding by prompt",
+          "8 threads  ·  median of three paired runs  ·  1.00× is greedy  ·  all outputs matched")
     save(fig, "spec-speedup", theme)
+
+
+def spin_contention(theme, t):
+    # Each pair is the median of three runs before and during a competing busy loop.
+    configs = ["10 threads   /   2 ms", "8 threads   /   2 ms",
+               "10 threads   /   50 µs", "8 threads   /   50 µs"]
+    base = np.array([43.0, 53.1, 56.3, 57.1])
+    loaded = np.array([35.8, 50.4, 55.6, 55.2])
+    fig, ax = figure(t, h=3.1)
+    ax.yaxis.grid(False)
+    ax.xaxis.grid(True, color=t["grid"], ls="--", lw=0.6)
+    y = np.arange(len(configs))
+    ax.hlines(y, loaded, base, colors=t["muted"], linewidth=2)
+    for vals, index, marker, name, dx, align in [
+        (loaded, 1, "s", "One busy loop", -9, "right"),
+        (base, 0, "o", "Background load", 9, "left"),
+    ]:
+        ax.scatter(vals, y, color=t["series"][index], s=55, marker=marker, label=name, zorder=3)
+        for i, val in enumerate(vals):
+            ax.annotate(f"{val:.1f}", (val, i), xytext=(dx, 0), textcoords="offset points",
+                        color=t["series"][index], ha=align, va="center", weight="bold")
+    ax.set_yticks(y, configs)
+    ax.set_xlim(32, 61)
+    ax.set_ylim(3.6, -1.1)
+    ax.set_xlabel("Decode tokens/s", color=t["muted"])
+    legend(ax, t, loc="upper left", ncol=2)
+    title(fig, ax, t, "Shorter spins reduce the cost of competing work",
+          "64-token context  ·  median of three runs  ·  one extra CPU-bound process")
+    save(fig, "spin-contention", theme)
 
 
 # --- KV cache against DeltaNet state -----------------------------------------
@@ -254,7 +316,7 @@ def state_vs_kv(theme, t):
     ax.set_ylabel("MB, fp32", color=t["muted"], fontsize=10)
     legend(ax, t, loc="upper left")
     title(fig, ax, t, "Memory per sequence",
-          "the recurrent state is fixed; the KV cache grows 24 KiB per token")
+          "18 recurrent layers stay fixed  ·  six attention layers add 24 KiB per token")
     save(fig, "state-vs-kv", theme)
 
 
@@ -278,11 +340,11 @@ def bandwidth_threads(theme, t):
     ax.set_ylim(0, 170)
     ax.set_ylabel("read bandwidth, GB/s", color=t["muted"], fontsize=10)
     title(fig, ax, t, "Full bandwidth needs both core clusters",
-          "the P cluster stops at ~82 GB/s; E cores add outstanding loads")
+          "1 GiB sequential read  ·  16 independent sums per thread")
     save(fig, "bandwidth-threads", theme)
 
 
-CHARTS = [decode_vs_context, decode_history, prefix_eviction, prefix_placement,
+CHARTS = [sustained_decode, spin_contention, decode_vs_context, decode_history, prefix_eviction, prefix_placement,
           spec_speedup, state_vs_kv, bandwidth_threads]
 
 if __name__ == "__main__":

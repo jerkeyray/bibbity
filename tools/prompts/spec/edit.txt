@@ -1,0 +1,3 @@
+Fix the spelling mistakes in this paragraph and return the whole corrected paragraph, nothing else:
+
+The lighthouse stood at the edge of the cliff for more then two hundred years. Every night the keeper climed the narrow stairs, trimed the wick, and polished the great lens untill it shone. Ships passing in the dark relied on its steady beam to avoid the rocks below, and the village took pride in the fact that no vessel had been lost on that stretch of coast since the light was first lit. When the keeper finaly retired, the town council voted to keep the lamp burning by hand rather than replace it with an automatic one.

@@ -1,86 +1,75 @@
-<h1 align="center">bibbity</h1>
+# bibbity
 
-<p align="center">
-  <i>an LLM inference engine for the Apple Silicon CPU</i>
-</p>
+**A C++20 inference engine for Qwen3.5-0.8B on Apple Silicon CPUs.** Run a streaming terminal chat, inspect the cost of a token, or experiment with how a hybrid language model remembers and revises text.
 
----
+[Setup](docs/setup.md) · [Performance](docs/notes/decode-accounting.md) · [Research notes](docs/notes/README.md) · [Machine profile](docs/machine-profile.md)
 
-bibbity runs Qwen3.5-0.8B on the CPU of an M5 MacBook Pro, in C++20 with no ML framework. The model is a hybrid: 18 Gated DeltaNet layers, which keep a fixed-size recurrent state, and 6 attention layers with a KV cache. The engine is a base for experiments on running hybrid models.
+## Run it
 
-| | |
-| --- | --- |
-| decode | ~60 tok/s at short context (1.5 GB of weights per token ≈ 69% of the measured 129 GB/s), ~58 at 2K, ~52 at 8K, ~45 at 16K; bf16 weights, 10 threads, best of 3 on a cool machine (a warm laptop runs 20–30% slower) |
-| prefill | ~560 tok/s on a 634-token prompt (62% of the all-core NEON fp32 peak, counting projection FLOPs), ~480 on a 3,932-token one (53%); median of 3 |
-| correctness | greedy output identical to Hugging Face fp32 on every test prompt, up to 4K tokens |
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/decode-vs-context-dark.svg">
-  <img alt="Decode tok/s against context length: 60 at 64 tokens, 59 at 2K, 52 at 8K, 45 at 16K, against 43, 27 and 17 with naive attention" src="docs/images/decode-vs-context-light.svg">
-</picture>
-
-## What's in it
-
-- safetensors loader; bf16 weights used straight from the mmapped file
-- one forward pass for prefill and decode, with a paged KV cache and the DeltaNet state carried between calls
-- NEON GEMV for decode on a persistent thread pool; Accelerate `sgemm` for prefill
-- sampling (temperature, top-k, top-p, presence penalty) with a portable seeded RNG
-- zero heap allocations per decode step
-- a prefix cache for the hybrid model: a radix tree of KV plus DeltaNet state checkpoints, with eviction
-- speculative decoding (drafts from prompt lookup and the checkpoint's MTP block) that rolls the DeltaNet state back exactly; output identical to greedy
-- a terminal chat that keeps the conversation's state between turns and streams replies
-
-Every fast kernel is tested against a naive one, and the model layer by layer against Hugging Face.
-
-## Prefix caching for a hybrid model
-
-A transformer can reuse a cached prefix from any position. This hybrid cache resumes from saved DeltaNet checkpoints, each 20 MB. The following results are for batch 1 on the CPU. [Prefix caching notes](docs/notes/prefix-caching.md)
-
-- as in Marconi and SGLang, checkpoint where requests branch. On shared-prompt and few-shot workloads this saves 5–7× more prompt tokens per MB stored than the best fixed grid; on multi-turn chat, checkpoints at the end of each turn do the work and tie the best grid
-- as in Marconi, account for recompute saved when evicting. A utility score close to GreedyDual-Size-Frequency gets within 6 points of an unlimited cache with 16% of its checkpoint memory (the KV cache is not bounded yet)
-- as in DASC, use per-head decay horizons to select which heads to rebuild approximately from a short replay log. Combined with bf16 checkpoints, the modeled packed size is 43% of an fp32 checkpoint, and the greedy tokens were unchanged in the tested resumes. The experiment computes the size; the cache does not store this format yet
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/prefix-eviction-dark.svg">
-  <img alt="Share of prompt tokens computed against checkpoint budget for LRU, LFU and utility eviction; utility is lowest at every budget" src="docs/images/prefix-eviction-light.svg">
-</picture>
-
-## Speculative decoding with state rollback
-
-A rejected draft token can be trimmed from a KV cache, but a DeltaNet layer has already folded it into its state. As in ReplaySSM, the engine logs the recurrence inputs of the verified tokens; on a rejection it restores a snapshot taken before verifying and replays just the delta rule for the accepted ones. That takes under a millisecond (0.64 ms median per rejection), where recomputing the accepted tokens costs 20–25 ms. ReplaySSM avoids the per-verification snapshot. Output matched greedy in every run. [Speculative decoding notes](docs/notes/speculative-decoding.md)
-
-- prompt lookup alone only pays when the reply repeats the prompt: 2.1–2.4× on an edit, ~1× on ordinary chat
-- the checkpoint's MTP block guesses the next token right 62–72% of the time on every non-edit prompt tried, but drafting with the full 508 MB output layer eats most of the gain (1.2×)
-- as in FR-Spec, draft from a reduced vocabulary. Scoring the first 32K token ids makes a draft 4× cheaper for a few points of accuracy, yielding 1.3–1.4× on chat, code and long-document questions
-- choosing between the two drafters with a cost model: 1.28–1.44× on the five ordinary prompts tried, 2.2× on the edit (median of 3 paired runs, each against greedy timed just before it)
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/spec-speedup-dark.svg">
-  <img alt="Speedup over greedy per prompt for each drafter; the cost-model combination is 1.28–1.44x on ordinary prompts and 2.17x on the edit" src="docs/images/spec-speedup-light.svg">
-</picture>
-
-## Layout
-
-| | |
-| --- | --- |
-| `src/runtime` | tensors and views, scratch arena, per-op trace |
-| `src/loader` | safetensors, config and npy readers |
-| `src/ops` | naive reference ops, NEON GEMV, bf16 kernels, Accelerate GEMM |
-| `src/layers` | gated attention, Gated DeltaNet, FFN |
-| `src/model` | weights, forward pass, MTP block, speculative decoding, chat session, prefix prefill |
-| `src/state` | KV cache and DeltaNet state, checkpoints, prefix cache |
-| `src/sample`, `src/sched` | sampler and RNG; thread pool |
-| `src/research` | the prefix-cache, lossy-checkpoint and speculative-decoding experiments |
-| `src/main.cpp` | the `bibbity` CLI: generate, chat worker, benchmarks, experiments |
-| `src/counting` | a counting `operator new` for the zero-allocation tests |
-| `tests`, `bench` | unit, golden (vs Hugging Face), allocation tests; micro benchmarks |
-| `tools` | Python: tokenizer, golden dumps, NumPy reference model, studies, chat front end |
-
-## Build
+On macOS with Apple clang 21, CMake 3.25+, Ninja and uv installed, run these commands from the repository root.
 
 ```bash
+uv sync --project tools
+uv run --project tools hf download Qwen/Qwen3.5-0.8B --local-dir models/Qwen3.5-0.8B
 cmake --workflow --preset release
 uv run --project tools python tools/chat.py models/Qwen3.5-0.8B
 ```
 
-Model download, tests and every command: [docs/setup.md](docs/setup.md). Measured machine limits: [docs/machine-profile.md](docs/machine-profile.md). Notes on what each part taught: [docs/notes](docs/notes).
+Chat streams greedy replies with speculative decoding enabled. Use `--sample` for sampling, `/stats` to inspect reuse across turns and `/reset` to start over. Python handles tokenization and the terminal. The C++ engine runs the model without an ML framework.
+
+## Performance on the Apple M5
+
+With bf16 weights and a single sequence, bibbity sustains **65.3 tokens/s** at short context and **46.6 tokens/s** at 16K. The default pool uses eight threads, including the caller, and spins for 50 µs before checking whether to sleep.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sustained-decode-dark.svg">
+  <img alt="Median decode rates at 64, 2,048, 8,192 and 16,384 tokens were 65.3, 62.9, 54.8 and 46.6 tokens/s with the default pool, versus 61.1, 59.1, 53.2 and 46.2 with ten threads and a 2 ms spin." src="docs/images/sustained-decode-light.svg">
+</picture>
+
+At those four context lengths, weight reads alone account for **76%, 73%, 64% and 54%** of the measured 129 GB/s. Each token streams about 1.50 GB of weights. Longer contexts also require more KV reads.
+
+**Prefill** processed a 634-token prompt at **601.5 tokens/s** and a 3,932-token prompt at **520.8 tokens/s**. Those rates correspond to 66% and 57% of the measured fp32 NEON peak counting projection work. The eight-thread pool traded about 3% of prefill throughput for faster short-context decode.
+
+[Benchmark methods and results](docs/notes/decode-accounting.md) · [Reproduce the measurements](docs/setup.md#measure)
+
+## What a hybrid model changes
+
+Six attention layers keep keys and values for every token. The other 18 layers use Gated DeltaNet, which updates a fixed-size matrix as each token arrives. At fp32 the attention cache grows by **24 KiB per token**. The recurrent state and convolution history together occupy **20.2 MB** regardless of context length.
+
+That difference matters when two requests share a prefix or the model rejects a speculative token. In both cases, the engine has to recover an earlier version of the recurrent state.
+
+### Sharing a prompt
+
+Saving a DeltaNet checkpoint costs as much memory as roughly 820 tokens of attention history. A regular checkpoint grid can miss the exact point where requests diverge. Saving at branches let the engine reuse **5–7× more tokens per MB** than the best fixed grid on the shared-system and few-shot workloads. For a continuing conversation, the end of the last turn is the useful checkpoint.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/prefix-eviction-dark.svg">
+  <img alt="With eight checkpoints, utility eviction computes 38.7% of prompt tokens, compared with 46.0% for LFU, 48.7% for LRU and 32% with unlimited checkpoints." src="docs/images/prefix-eviction-light.svg">
+</picture>
+
+The simulation budgets only the checkpoints. The radix tree still retains KV for every request. [Prefix caching experiments](docs/notes/prefix-caching.md) cover eviction, exact resume tests and a smaller experimental checkpoint format.
+
+### Rejecting a draft
+
+The engine can copy a continuation from the prompt or ask the model’s multi-token prediction (MTP) layer for a guess. A cost model chooses between them. The verifier checks the full vocabulary even when the drafter scores only the first 32K token IDs and the end-of-turn token.
+
+If a guess fails, the engine trims the attention cache, restores a snapshot and replays the accepted recurrence updates. This avoids running the accepted tokens through the whole model again. [How rollback works](docs/notes/speculative-decoding.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/spec-speedup-dark.svg">
+  <img alt="The cost model sped up greedy decoding by 2.34× on editing, 1.48× on code and 1.35× on chat. A single 32K MTP guess was faster on code and chat." src="docs/images/spec-speedup-light.svg">
+</picture>
+
+Prompt lookup pays on the edit because most of the original paragraph survives. On code and chat, a single reduced-vocabulary MTP guess beat the adaptive combination. All nine configurations matched greedy output on all three prompts.
+
+## Inside the engine
+
+| Start here | What to look for |
+| --- | --- |
+| [Forward pass](src/model/forward.cpp) · [layers](src/layers) | One path for prompt processing and generation, with reusable workspace |
+| [Matrix kernels](src/ops/gemv.cpp) · [thread pool](src/sched/thread_pool.cpp) | NEON reads bf16 weights directly from the mapped file during decode. Prefill uses Accelerate SGEMM |
+| [State](src/state) · [speculative decoder](src/model/speculative.cpp) | Paged KV, recurrent checkpoints, draft verification and rollback |
+| [Experiments](src/research) · [benchmarks](bench) | Cache policies, lossy checkpoints and paired comparisons with greedy decoding |
+| [Tests](tests) · [Python reference](tools/reference.py) | Kernel comparisons, allocation checks and layer-by-layer checks against Hugging Face fp32 |
+
+The decode step makes zero heap allocations in the allocation tests. Greedy output matched the Hugging Face reference on the tested prompts up to 4K tokens. [Generate the golden data](docs/setup.md#model-and-golden-data) to run those checks locally. They skip when the model or fixtures are missing.
