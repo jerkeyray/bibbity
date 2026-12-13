@@ -52,7 +52,26 @@ TEST(ThreadPool, ResultsVisibleAfterRun) {
     }
 }
 
-// Workers sleep after ~2 ms idle; a job after that must still wake them and finish.
+TEST(ThreadPool, StatsStayWithinMeasurementWindow) {
+    ThreadPool pool(4);
+    for (int i = 0; i < 100; ++i) {
+        pool.enable_stats(true);
+        expect_each_once(pool, 40);
+        const auto stats = pool.stats();
+        EXPECT_EQ(stats.jobs, 1);
+        EXPECT_EQ(stats.tasks, 40);
+        EXPECT_GE(stats.run_ns, stats.tail_ns);
+        EXPECT_GT(stats.busy_ns, 0);
+        EXPECT_LE(stats.busy_ns, pool.size() * stats.run_ns);
+        pool.enable_stats(false);
+        pool.reset_stats();
+        expect_each_once(pool, 40);
+        EXPECT_EQ(pool.stats().jobs, 0);
+        EXPECT_EQ(pool.stats().busy_ns, 0);
+    }
+}
+
+// A job after an idle gap must still wake the workers and finish.
 TEST(ThreadPool, WakesAfterIdle) {
     ThreadPool pool(4);
     expect_each_once(pool, 16);

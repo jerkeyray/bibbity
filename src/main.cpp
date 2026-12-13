@@ -8,6 +8,10 @@
 //     sampling: --temp T  --top-k K  --top-p P  --presence X  --seed S
 //                    --recommended  (Qwen3.5 text, thinking off: T 1.0, top-k 20, presence 2.0)
 //   bibbity bench-decode <model_dir> [ctx ...]         decode tok/s at each context length
+//   bibbity profile-decode <model_dir> [--ctx N] [--steps N] [--seconds S]
+//                                                      where a decode step's time goes: traced
+//                                                      ops, untraced time, the pool; --seconds:
+//                                                      sustained tok/s over time instead
 //   bibbity memory <model_dir> [ctx ...]               KV cache vs DeltaNet state bytes
 //   bibbity prefix-bench <model_dir> <ids_file>        prefix-cache checkpoint policies
 //   bibbity prefix-evict <model_dir> <ids_file>        eviction rules x budgets (simulated)
@@ -25,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +52,7 @@
 #include "research/spec_bench.h"
 #include "runtime/trace.h"
 #include "sample/sampler.h"
+#include "sched/thread_pool.h"
 #include "state/state.h"
 
 namespace {
@@ -319,6 +325,173 @@ int cmd_bench_decode(const std::string& dir, const std::vector<std::int64_t>& co
     return 0;
 }
 
+// Where a decode step's wall time goes. Like bench-decode, the context is filled with zeros
+// (timing depends on how much is cached, not on what). Three views of the same steps:
+//   - the per-op trace, and the wall time no traced scope covers
+//   - the pool: time inside run(), the caller's wait for stragglers, how busy the threads were
+//   - the rest: wall time outside run(), i.e. work done by the calling thread alone
+// The trace and the pool counters each add a few clock reads, so the run is repeated with
+// both off for the clean tok/s.
+//
+// --seconds S runs decode back to back for S seconds instead and prints tok/s per window, to
+// show how speed changes as the machine warms up. Every 256 steps the context is rewound to
+// --ctx so the attention cost stays the same.
+int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t steps,
+                       double seconds) {
+    const std::unique_ptr<Loaded> m = load_model(dir, true);
+    if (!m) return 1;
+    const ModelConfig& c = m->cfg;
+    constexpr std::int64_t kRewind = 256;
+    const auto capacity = ctx + (seconds > 0 ? kRewind : std::max(steps, std::int64_t{16})) + 1;
+    auto fresh_state = [&] {
+        ModelState initial = make_state(c, capacity);
+        for (KVCache& kv : initial.kv) {
+            if (kv.k.empty()) continue;
+            std::fill_n(kv.k.data(), kv.k.numel(), 0.0f);
+            std::fill_n(kv.v.data(), kv.v.numel(), 0.0f);
+        }
+        return initial;
+    };
+    ModelState state = fresh_state();
+    auto rewind = [&] {
+        for (KVCache& kv : state.kv) {
+            if (!kv.k.empty()) kv.len = ctx;
+        }
+        state.pos = ctx;
+    };
+    rewind();
+    Workspace ws = make_workspace(c, 1, capacity);
+    Tensor logits({c.vocab});
+    Sampler sampler(c.vocab, SamplingParams{});
+    sched::ThreadPool& pool = sched::pool();
+    constexpr std::int32_t kStartToken = 760;
+    std::int32_t tok = kStartToken;
+    auto step = [&] {
+        const std::int32_t one[] = {tok};
+        forward(m->w, c, one, state, ws, logits.view());
+        tok = sampler.sample(logits.view());  // greedy: an argmax over the vocab, as in generate
+    };
+
+    std::fprintf(stderr, "threads %d, spin %lld us, ctx %lld\n", pool.size(),
+                 static_cast<long long>(sched::spin_us()), static_cast<long long>(ctx));
+
+    if (seconds > 0) {
+        // Sustained: one line per window of ~5 s.
+        std::printf("| t (s) | tok/s | ms/token |\n| --- | --- | --- |\n");
+        const auto start = Clock::now();
+        auto win = start;
+        std::int64_t n = 0;
+        std::int64_t since_rewind = 0;
+        for (;;) {
+            step();
+            ++n;
+            if (++since_rewind == kRewind) {
+                rewind();
+                since_rewind = 0;
+            }
+            const double w = ms_since(win);
+            const double elapsed = ms_since(start);
+            const bool finished = elapsed >= seconds * 1e3;
+            if (w >= 5000.0 || finished) {
+                std::printf("| %.2f | %.1f | %.2f |\n", elapsed / 1e3,
+                            static_cast<double>(n) / (w / 1e3), w / static_cast<double>(n));
+                std::fflush(stdout);
+                n = 0;
+                win = Clock::now();
+                if (finished) break;
+            }
+        }
+        return 0;
+    }
+
+    // Warm up: page in the weights, wake the workers, settle the caches.
+    for (int i = 0; i < 16; ++i) step();
+
+    rusage ru0{};
+    rusage ru1{};
+    auto timed = [&](bool instrument, std::vector<double>& ms_out) {
+        ms_out.reserve(static_cast<std::size_t>(steps));
+        state = ModelState{};
+        state = fresh_state();
+        tok = kStartToken;
+        sampler.reset();
+        rewind();
+        if (instrument) {
+            trace().clear();
+            trace().enable(true);
+            pool.reset_stats();
+            pool.enable_stats(true);
+            getrusage(RUSAGE_SELF, &ru0);
+        }
+        for (std::int64_t s = 0; s < steps; ++s) {
+            const auto t0 = Clock::now();
+            step();
+            ms_out.push_back(ms_since(t0));
+        }
+        if (instrument) getrusage(RUSAGE_SELF, &ru1);
+        trace().enable(false);
+        pool.enable_stats(false);
+    };
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2;
+    };
+
+    std::vector<double> clean;
+    timed(false, clean);
+    std::vector<double> inst;
+    timed(true, inst);
+    const double clean_ms = median(clean);
+    const double inst_ms = median(inst);
+    const sched::ThreadPool::Stats ps = pool.stats();
+
+    double wall_ms = 0;
+    for (double x : inst) wall_ms += x;
+    const double per = static_cast<double>(steps);
+    std::int64_t traced_ns = 0;
+    std::int64_t traced_bytes = 0;
+    for (const TraceEntry& e : trace().entries()) {
+        traced_ns += e.ns;
+        traced_bytes += e.bytes;
+    }
+    const double tok_ms = wall_ms / per;
+    const double traced_ms = static_cast<double>(traced_ns) / 1e6 / per;
+    const double run_ms = static_cast<double>(ps.run_ns) / 1e6 / per;
+    const double tail_ms = static_cast<double>(ps.tail_ns) / 1e6 / per;
+    const double busy_ms = static_cast<double>(ps.busy_ns) / 1e6 / per;
+    const double gb = static_cast<double>(traced_bytes) / 1e9 / per;
+
+    std::printf("decode, ctx %lld, %lld steps, %d threads, spin %lld us\n",
+                static_cast<long long>(ctx), static_cast<long long>(steps), pool.size(),
+                static_cast<long long>(sched::spin_us()));
+    std::printf("  clean        %7.2f ms/token median  %6.2f tok/s  %6.1f GB/s over %.3f GB\n",
+                clean_ms, 1e3 / clean_ms, gb / (clean_ms / 1e3), gb);
+    std::printf("  instrumented %7.2f ms/token median  (%+.1f%% vs clean)\n", inst_ms,
+                100.0 * (inst_ms / clean_ms - 1.0));
+    std::printf("  breakdown    %7.2f ms/token instrumented mean\n", tok_ms);
+    std::printf("  traced ops   %7.2f ms   untraced %6.3f ms\n", traced_ms, tok_ms - traced_ms);
+    std::printf("  in pool run  %7.2f ms   (%.1f jobs, %.1f tasks/job, caller ran %.0f%% of "
+                "tasks)\n",
+                run_ms, static_cast<double>(ps.jobs) / per,
+                ps.jobs ? static_cast<double>(ps.tasks) / static_cast<double>(ps.jobs) : 0.0,
+                ps.tasks ? 100.0 * static_cast<double>(ps.caller_tasks) /
+                               static_cast<double>(ps.tasks)
+                         : 0.0);
+    std::printf("    caller waiting on stragglers %6.3f ms (%.1f us/job)\n", tail_ms,
+                ps.jobs ? static_cast<double>(ps.tail_ns) / 1e3 / static_cast<double>(ps.jobs)
+                        : 0.0);
+    std::printf("    thread-busy  %7.2f ms of %.2f available (%.0f%%)\n", busy_ms,
+                run_ms * pool.size(), run_ms > 0 ? 100.0 * busy_ms / (run_ms * pool.size()) : 0.0);
+    std::printf("  outside pool %7.2f ms   (calling thread alone)\n", tok_ms - run_ms);
+    // Context switches of the whole process (all threads): involuntary means the scheduler
+    // took the core away, voluntary means a thread blocked (a worker going to sleep).
+    std::printf("  switches     %7.1f involuntary, %.1f voluntary per token\n",
+                static_cast<double>(ru1.ru_nivcsw - ru0.ru_nivcsw) / per,
+                static_cast<double>(ru1.ru_nvcsw - ru0.ru_nvcsw) / per);
+    print_trace(steps);
+    return 0;
+}
+
 // What the state costs at each context length: the KV cache grows with it, the DeltaNet
 // state doesn't. Computed from real allocations, fp32.
 int cmd_memory(const std::string& dir, const std::vector<std::int64_t>& contexts) {
@@ -515,6 +688,8 @@ int usage() {
                  "      [--temp T] [--top-k K] [--top-p P] [--presence X] [--seed S]\n"
                  "      [--recommended]\n"
                  "  bibbity bench-decode <model_dir> [ctx ...]   (default 64 512 2048 8192)\n"
+                 "  bibbity profile-decode <model_dir> [--ctx N] [--steps N] [--seconds S]\n"
+                 "      (default ctx 64, 128 steps; BIBBITY_THREADS, BIBBITY_SPIN_US)\n"
                  "  bibbity memory <model_dir> [ctx ...]         (default 1024 8192 32768)\n"
                  "  bibbity prefix-bench <model_dir> <ids_file>  (ids: >= 2,600 tokens of text)\n"
                  "  bibbity prefix-evict <model_dir> <ids_file>  (ids: >= 3,900; simulated)\n"
@@ -621,6 +796,28 @@ int main(int argc, char** argv) {
     }
     if (cmd == "bench-decode") {
         return cmd_bench_decode(dir, parse_contexts(argc, argv, 3, {64, 512, 2048, 8192}));
+    }
+    if (cmd == "profile-decode") {
+        std::int64_t ctx = 64;
+        std::int64_t steps = 128;
+        double seconds = 0;
+        for (int i = 3; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (i + 1 == argc) return usage();
+            const char* value = argv[++i];
+            char* end = nullptr;
+            if (a == "--ctx" || a == "--steps") {
+                const auto n = std::strtoll(value, &end, 10);
+                if (*end || n < 1) return usage();
+                (a == "--ctx" ? ctx : steps) = std::min<std::int64_t>(n, 65'536);
+            } else if (a == "--seconds") {
+                seconds = std::strtod(value, &end);
+                if (*end || !std::isfinite(seconds) || seconds <= 0) return usage();
+            } else {
+                return usage();
+            }
+        }
+        return cmd_profile_decode(dir, ctx, steps, seconds);
     }
     if (cmd == "memory") {
         return cmd_memory(dir, parse_contexts(argc, argv, 3, {1024, 8192, 32768}));

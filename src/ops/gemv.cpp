@@ -33,6 +33,7 @@
 #include <arm_neon.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 
 #include "ops/check_shapes.h"
@@ -52,6 +53,19 @@ constexpr std::int64_t kParallelMinBytes = std::int64_t{256} << 10;
 // Rows per task: at least this many, a multiple of kRows. Small enough to balance P and E
 // cores (tasks are claimed dynamically), big enough that claiming stays cheap.
 constexpr std::int64_t kMinTaskRows = 32;
+
+// Tasks per pool thread for one GEMV: BIBBITY_TASKS_PER_THREAD if set, else 4. A knob for
+// measuring the tail (how long the last task keeps the others waiting), not a tuning flag.
+std::int64_t tasks_per_thread() {
+    static const std::int64_t n = [] {
+        if (const char* env = std::getenv("BIBBITY_TASKS_PER_THREAD")) {
+            const auto v = std::strtoll(env, nullptr, 10);
+            if (v >= 1) return std::min<std::int64_t>(v, 128);
+        }
+        return std::int64_t{4};
+    }();
+    return n;
+}
 
 // How a kernel reads 16 consecutive weights as 4 fp32 vectors, and one weight as a float.
 struct F32Load {
@@ -169,7 +183,7 @@ void gemv(const typename L::T* pw, std::int64_t n, std::int64_t k, const float* 
         return;
     }
     // About 4 tasks per thread, so a fast P core can take more than a slow E core.
-    const std::int64_t want = static_cast<std::int64_t>(pool.size()) * 4;
+    const std::int64_t want = static_cast<std::int64_t>(pool.size()) * tasks_per_thread();
     std::int64_t per = std::max(kMinTaskRows, (n + want - 1) / want);
     per = (per + kRows - 1) / kRows * kRows;
     const auto tasks = static_cast<int>((n + per - 1) / per);

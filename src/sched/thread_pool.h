@@ -4,8 +4,8 @@
 // A decode step runs ~150 GEMVs, many of them 20-200 microseconds long. Starting threads per
 // call (std::thread, std::async) costs tens of microseconds each time, and a condition
 // variable wake is ~10-50 us on macOS. So the workers live for the whole process and, after
-// a job, spin for a short while waiting for the next one before going to sleep. Between the
-// GEMVs of one token they never sleep, so a job starts in well under a microsecond.
+// a job, spin for a short while waiting for the next one before going to sleep. Short gaps
+// between GEMVs can then avoid a condition variable wake.
 //
 // run(n, f) calls f(0) .. f(n-1), each exactly once, spread over the workers and the calling
 // thread, and returns when all are done. Tasks are claimed dynamically (a shared counter), so
@@ -43,10 +43,25 @@ class ThreadPool {
     using TaskFn = void (*)(void* ctx, int i);
     void run_raw(int n, TaskFn fn, void* ctx);
 
+    // Optional counters, off by default. Call enable_stats(), reset_stats() and stats()
+    // only between run() calls. Times sum parallel jobs since the last reset.
+    struct Stats {
+        std::int64_t jobs = 0;        // run() calls that went to the workers
+        std::int64_t tasks = 0;       // tasks in those jobs
+        std::int64_t run_ns = 0;      // wall time inside those run() calls
+        std::int64_t tail_ns = 0;     // caller waiting for workers after its own share
+        std::int64_t busy_ns = 0;     // summed wall time in task bodies, including stalls
+        std::int64_t caller_tasks = 0;  // tasks the calling thread ran itself
+    };
+    void enable_stats(bool on) { stats_on_.store(on, std::memory_order_relaxed); }
+    void reset_stats();
+    Stats stats() const;
+
   private:
     void worker_loop();
     // Claim and run tasks of the job published as `word`'s generation until none are left.
-    void drain();
+    // Returns how many tasks this thread ran.
+    int drain();
 
     std::vector<std::thread> workers_;
 
@@ -70,6 +85,10 @@ class ThreadPool {
     std::atomic<bool> stop_{false};
     std::mutex m_;
     std::condition_variable cv_;
+
+    std::atomic<bool> stats_on_{false};
+    alignas(128) std::atomic<std::int64_t> busy_ns_{0};  // added to by every thread
+    Stats st_;  // the other counters: written only by the thread calling run()
 };
 
 // The process-wide pool, created on first use with default_threads() threads.
@@ -79,8 +98,10 @@ ThreadPool& pool();
 // progress. For benches and the CLI's --threads.
 void set_threads(int n);
 
-// BIBBITY_THREADS if set, else every core (hw.ncpu): decode is bandwidth-bound and the E
-// cores add bandwidth (docs/machine-profile.md: 82 GB/s on the P cores, 129 on all 10).
+// How long an idle worker spins before it sleeps: BIBBITY_SPIN_US if set, else 2000 us.
+std::int64_t spin_us();
+
+// BIBBITY_THREADS if set, else the hardware thread count.
 int default_threads();
 
 }  // namespace bibbity::sched

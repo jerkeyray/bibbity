@@ -2,6 +2,7 @@
 
 #include <pthread/qos.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -29,10 +30,14 @@ constexpr std::uint32_t gen_of(std::uint64_t w) { return static_cast<std::uint32
 constexpr int n_of(std::uint64_t w) { return static_cast<int>((w >> 16) & 0xFFFF); }
 constexpr int idx_of(std::uint64_t w) { return static_cast<int>(w & 0xFFFF); }
 
-// How long an idle worker spins before sleeping. Long enough to cover the gaps inside a
-// decode step (norms, the DeltaNet update, sampling: tens to hundreds of microseconds), short
-// enough that an idle process doesn't burn cores for long.
-constexpr auto kSpinFor = std::chrono::milliseconds(2);
+// Idle spin duration unless BIBBITY_SPIN_US is set.
+constexpr std::int64_t kDefaultSpinUs = 2000;
+
+using Clock = std::chrono::steady_clock;
+
+std::int64_t ns_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+}
 
 inline void cpu_relax() { __builtin_arm_yield(); }
 
@@ -62,6 +67,9 @@ void ThreadPool::run_raw(int n, TaskFn fn, void* ctx) {
     }
     BIBBITY_CHECK(n <= kMaxTasks, "ThreadPool::run: at most 65535 tasks");
 
+    const bool timed = stats_on_.load(std::memory_order_relaxed);
+    const auto t0 = timed ? Clock::now() : Clock::time_point{};
+
     // Only this thread writes jobs, so it can read the generation relaxed. All tasks of the
     // previous job are finished (we waited for done_), so no worker is using fn_/ctx_.
     const std::uint32_t gen = gen_of(next_.load(std::memory_order_relaxed)) + 1;
@@ -78,24 +86,57 @@ void ThreadPool::run_raw(int n, TaskFn fn, void* ctx) {
         cv_.notify_all();
     }
 
-    drain();  // the caller works too
+    if (!timed) {
+        drain();  // the caller works too
+        while (done_.load(std::memory_order_acquire) < n) cpu_relax();
+        return;
+    }
+    const int mine = drain();
+    const Clock::time_point t1 = Clock::now();
     while (done_.load(std::memory_order_acquire) < n) cpu_relax();
+    const Clock::time_point t2 = Clock::now();
+    st_.jobs += 1;
+    st_.tasks += n;
+    st_.caller_tasks += mine;
+    st_.run_ns += ns_between(t0, t2);
+    st_.tail_ns += ns_between(t1, t2);
 }
 
-void ThreadPool::drain() {
+void ThreadPool::reset_stats() {
+    st_ = Stats{};
+    busy_ns_.store(0, std::memory_order_relaxed);
+}
+
+ThreadPool::Stats ThreadPool::stats() const {
+    Stats s = st_;
+    s.busy_ns = busy_ns_.load(std::memory_order_relaxed);
+    return s;
+}
+
+int ThreadPool::drain() {
+    int ran = 0;
     std::uint64_t w = next_.load(std::memory_order_acquire);
+    // Publication also orders the caller's stats setting for this generation.
+    const bool timed = stats_on_.load(std::memory_order_relaxed);
     const std::uint32_t gen = gen_of(w);
     const TaskFn fn = fn_.load(std::memory_order_relaxed);
     void* const ctx = ctx_.load(std::memory_order_relaxed);
     while (gen_of(w) == gen && idx_of(w) < n_of(w)) {
         if (next_.compare_exchange_weak(w, w + 1, std::memory_order_acq_rel,
                                         std::memory_order_acquire)) {
+            const auto start = timed ? Clock::now() : Clock::time_point{};
             fn(ctx, idx_of(w));
+            // Publish the duration before the caller can observe job completion.
+            if (timed) {
+                busy_ns_.fetch_add(ns_between(start, Clock::now()), std::memory_order_relaxed);
+            }
+            ++ran;
             done_.fetch_add(1, std::memory_order_release);
             w = next_.load(std::memory_order_acquire);
         }
         // On failure w now holds the current word: the loop re-checks it.
     }
+    return ran;
 }
 
 void ThreadPool::worker_loop() {
@@ -109,12 +150,12 @@ void ThreadPool::worker_loop() {
     for (;;) {
         std::uint32_t s = seq_.load(std::memory_order_acquire);
         if (s == seen) {
-            const auto spin_until = std::chrono::steady_clock::now() + kSpinFor;
+            const auto spin_until = Clock::now() + std::chrono::microseconds(spin_us());
             int i = 0;
             while ((s = seq_.load(std::memory_order_acquire)) == seen) {
                 cpu_relax();
                 if ((++i & 1023) != 0) continue;
-                if (std::chrono::steady_clock::now() < spin_until) continue;
+                if (Clock::now() < spin_until) continue;
                 std::unique_lock<std::mutex> lock(m_);
                 sleepers_.fetch_add(1, std::memory_order_seq_cst);
                 cv_.wait(lock, [&] { return seq_.load(std::memory_order_seq_cst) != seen; });
@@ -134,10 +175,22 @@ std::unique_ptr<ThreadPool>& global() {
 }
 }  // namespace
 
+std::int64_t spin_us() {
+    static const std::int64_t us = [] {
+        if (const char* env = std::getenv("BIBBITY_SPIN_US")) {
+            char* end = nullptr;
+            const auto v = std::strtoll(env, &end, 10);
+            if (end != env && *end == '\0' && v >= 0) return std::min<std::int64_t>(v, 1'000'000);
+        }
+        return kDefaultSpinUs;
+    }();
+    return us;
+}
+
 int default_threads() {
     if (const char* env = std::getenv("BIBBITY_THREADS")) {
-        const int n = std::atoi(env);
-        if (n >= 1) return n;
+        const auto n = std::strtol(env, nullptr, 10);
+        if (n >= 1) return static_cast<int>(std::min(n, 256L));
     }
     const unsigned hw = std::thread::hardware_concurrency();
     return hw == 0 ? 1 : static_cast<int>(hw);
