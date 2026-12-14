@@ -9,6 +9,10 @@
 // Shapes are checked against the config: a wrong or missing tensor is a load error naming
 // it. Vision weights are never touched; the MTP block loads when the checkpoint has one.
 //
+// W4A8 packs main-model matrices at load. Embedding and output share that
+// packed table. Tiny DeltaNet control projections and MTP weights borrow BF16,
+// so the mapping must stay alive. Results differ from the two float formats.
+//
 // Linear weights keep nn.Linear's [out, in] layout, the order ops::matvec/matmul expect.
 
 #include <optional>
@@ -80,7 +84,8 @@ struct ModelWeights {
 
 // Load every text-model weight from an opened checkpoint.
 Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& cfg,
-                                  WeightFormat format = WeightFormat::BF16);
+                                  WeightFormat format = WeightFormat::BF16,
+                                  Int4Scale scale = Int4Scale::Peak);
 
 // The single .safetensors file in model_dir.
 Result<std::string> find_checkpoint(const std::string& model_dir);

@@ -7,6 +7,7 @@
 
 #include "layers/layers.h"
 #include "ops/ops.h"
+#include "research/int4.h"
 #include "runtime/check.h"
 #include "runtime/trace.h"
 
@@ -113,7 +114,7 @@ void forward_impl(const ModelWeights& w, const ModelConfig& c, std::span<const s
                   const Observer& observe, bool is_prefill) {
     const auto T = static_cast<std::int64_t>(ids.size());
     BIBBITY_CHECK(T > 0, "forward: no tokens");
-    BIBBITY_CHECK(logits.rank() == 1 && logits.shape(0) == c.vocab,
+    BIBBITY_CHECK(logits.rank() == 1 && logits.shape(0) == c.vocab && logits.is_contiguous(),
                   "forward: logits must be [vocab]");
     BIBBITY_CHECK(state.pos + T <= ws.max_context, "forward: past the workspace's max context");
     BIBBITY_CHECK(!observe || T <= ws.max_chunk,
@@ -140,7 +141,9 @@ void forward_impl(const ModelWeights& w, const ModelConfig& c, std::span<const s
         // already the [out, in] layout matvec wants. A third of all decode bytes, so it goes
         // through the fast GEMV like every other decode-shaped product.
         BIBBITY_TRACE("lm_head", w.embed.bytes());
-        if (w.embed.format() == WeightFormat::BF16) {
+        if (w.embed.format() == WeightFormat::W4A8) {
+            w.embed.packed().project(last.data(), logits.data(), 1, 0, c.vocab);
+        } else if (w.embed.format() == WeightFormat::BF16) {
             ops::matvec_bf16(w.embed.bf16(), last, logits);
         } else {
             ops::matvec_fast(w.embed.f32(), last, logits);

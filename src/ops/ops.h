@@ -104,7 +104,8 @@ class SmallBatchScope {
 // out = x wᵀ for x [T, K]. By default one row uses GEMV and multiple rows use GEMM.
 // GEMV and GEMM sum in different orders.
 void linear(ConstTensorView x, ConstTensorView w, TensorView out);
-// The same for a Weight in either format.
+// W4A8 streams up to eight inputs per weight pass and uses a wider kernel for longer
+// prefill calls. Each row's arithmetic matches a single-token call exactly.
 void linear(ConstTensorView x, const Weight& w, TensorView out);
 
 // ---- Model-specific ----
@@ -112,7 +113,7 @@ void linear(ConstTensorView x, const Weight& w, TensorView out);
 // out[t] = table[ids[t]]. table [V, H], out [T, H] with T = ids.size(). A row copy, no math.
 // Every id must be in [0, V).
 void embedding(ConstTensorView table, std::span<const std::int32_t> ids, TensorView out);
-// The same for a Weight table in either format (bf16 rows are widened, exactly).
+// Weight tables widen BF16 rows exactly or unpack an approximate W4A8 row.
 void embedding(const Weight& table, std::span<const std::int32_t> ids, TensorView out);
 
 // Rotary position embedding, in place, on x [T, heads, head_dim]. Only the first

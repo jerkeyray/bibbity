@@ -84,12 +84,18 @@ struct Loaded {
     ModelWeights w;
 };
 
-// Config + checkpoint + fp32 weights, or nullptr after printing the error.
-// BIBBITY_WEIGHTS=f32 loads the matrices widened to fp32 (3 GB), for
-// comparisons; the default is bf16, borrowed from the mmap.
-WeightFormat weight_format() {
+// The checkpoint stays in BF16. Only the in-memory representation changes.
+struct WeightOptions {
+    WeightFormat format;
+    Int4Scale scale = Int4Scale::Peak;
+};
+
+WeightOptions weight_options() {
     const char* v = std::getenv("BIBBITY_WEIGHTS");
-    return v != nullptr && std::string(v) == "f32" ? WeightFormat::F32 : WeightFormat::BF16;
+    if (v && std::strcmp(v, "w4a8-fit") == 0) return {WeightFormat::W4A8, Int4Scale::Fitted};
+    if (v && std::strcmp(v, "w4a8") == 0) return {WeightFormat::W4A8};
+    if (v && std::strcmp(v, "f32") == 0) return {WeightFormat::F32};
+    return {WeightFormat::BF16};
 }
 
 std::unique_ptr<Loaded> load_model(const std::string& dir, bool willneed) {
@@ -104,7 +110,8 @@ std::unique_ptr<Loaded> load_model(const std::string& dir, bool willneed) {
     if (willneed) {
         st.value().file().advise_willneed();  // 2x faster cold, small cost warm
     }
-    Result<ModelWeights> w = load_weights(st.value(), cfg.value(), weight_format());
+    const auto options = weight_options();
+    auto w = load_weights(st.value(), cfg.value(), options.format, options.scale);
     if (!w) {
         std::fprintf(stderr, "error: %s\n", w.error().c_str());
         return nullptr;
@@ -134,7 +141,8 @@ int cmd_load(const std::string& dir, bool willneed) {
     const double open_ms = ms_since(t_open);
     const Faults f1 = faults_now();
     const auto t_conv = Clock::now();
-    Result<ModelWeights> w = load_weights(st.value(), cfg.value(), weight_format());
+    const auto options = weight_options();
+    auto w = load_weights(st.value(), cfg.value(), options.format, options.scale);
     if (!w) {
         std::fprintf(stderr, "error: %s\n", w.error().c_str());
         return 1;
@@ -162,12 +170,15 @@ int cmd_load(const std::string& dir, bool willneed) {
                             l.delta.out_proj.bytes();
         }
     }
+    const char* qname = options.scale == Int4Scale::Fitted ? "w4a8-fit" : "w4a8";
+    const bool packed = w.value().embed.format() == WeightFormat::W4A8;
     const bool bf16 = w.value().embed.format() == WeightFormat::BF16;
     std::printf("  weights (%s)    %8.1f ms   faults: minor %ld, major %ld\n",
-                bf16 ? "bf16" : "fp32", conv_ms, f2.minor - f1.minor, f2.major - f1.major);
+                packed ? qname : bf16 ? "bf16" : "fp32", conv_ms,
+                f2.minor - f1.minor, f2.major - f1.major);
     std::printf("  total             %8.1f ms   file %.2f GB, matrices %.2f GB (%s)\n", total_ms,
                 file_gb, static_cast<double>(matrix_bytes) / 1e9,
-                bf16 ? "borrowed from the mapping" : "widened copies");
+                packed ? "packed + bf16" : bf16 ? "borrowed from the mapping" : "widened copies");
     std::printf("  peak RSS          %8.2f GB   (%zu layers)\n", rss_gb, w.value().layers.size());
     return 0;
 }
@@ -710,7 +721,7 @@ int usage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  bibbity load <model_dir> [--willneed]\n"
-                 "  (BIBBITY_WEIGHTS=f32 widens the weights to fp32; default bf16 from the mmap)\n"
+                 "  (BIBBITY_WEIGHTS=bf16 (default), f32, w4a8 or w4a8-fit)\n"
                  "  bibbity generate <model_dir> <ids_file> [n] [--trace]\n"
                  "      [--temp T] [--top-k K] [--top-p P] [--presence X] [--seed S]\n"
                  "      [--recommended]\n"

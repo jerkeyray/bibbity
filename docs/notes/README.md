@@ -28,3 +28,7 @@ The notes below follow the engine from basic operations to end-to-end experiment
 12. [Chat](chat.md): one snapshot per turn
 13. [Prefix caching for a hybrid model](prefix-caching.md): where to checkpoint DeltaNet state, what to evict, lossy checkpoints
 14. [Speculative decoding with state rollback](speculative-decoding.md): replaying the delta rule, MTP drafts, a cost model
+
+**Quantization**
+
+15. [Four-bit CPU projections](int4.md) compares packed W4A8 and BF16 on the same checkpoint.

@@ -5,6 +5,7 @@
 
 #include "layers/layers.h"
 #include "ops/ops.h"
+#include "research/int4.h"
 #include "runtime/check.h"
 #include "runtime/trace.h"
 
@@ -93,7 +94,11 @@ std::int32_t mtp_draft_token(const ModelWeights& w, ConstTensorView y, std::int6
                   "mtp_draft_token: scratch needs vocab_n + 1 floats");
     // logits[0, vocab_n), then the extra id's logit at index vocab_n.
     const auto rows = [&](std::int64_t first, std::int64_t n, TensorView out) {
-        if (w.embed.format() == WeightFormat::BF16) {
+        if (w.embed.format() == WeightFormat::W4A8) {
+            BIBBITY_CHECK(y.numel() == H && y.is_contiguous() && out.is_contiguous(),
+                          "bad MTP projection shape");
+            w.embed.packed().project(y.data(), out.data(), 1, first, n);
+        } else if (w.embed.format() == WeightFormat::BF16) {
             ops::matvec_bf16({w.embed.bf16().data + first * H, n, H}, y, out);
         } else {
             ops::matvec_fast(w.embed.f32().slice(first, first + n), y, out);

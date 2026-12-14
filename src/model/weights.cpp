@@ -1,5 +1,7 @@
 #include "model/weights.h"
 
+#include "research/int4.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
@@ -14,23 +16,36 @@ constexpr const char* kPrefix = "model.language_model.";
 // Loads into `dst` and records the first error. Keeps each weight to one line below.
 class Loader {
   public:
-    Loader(const Safetensors& st, WeightFormat format) : st_(st), format_(format) {}
+    Loader(const Safetensors& st, WeightFormat format, Int4Scale scale)
+        : st_(st), format_(format), scale_(scale) {}
 
     // Names below are relative to this prefix.
     void set_prefix(std::string prefix) { prefix_ = std::move(prefix); }
 
-    // A 2D matrix. bf16 in the checkpoint + BF16 format: borrow the mapped bytes. Otherwise
-    // widen to an owned fp32 Tensor.
+    // A checkpoint matrix can be borrowed, packed once, or widened to fp32.
     void get(Weight& dst, const std::string& name, std::int64_t rows, std::int64_t cols) {
         if (!error_.empty()) return;
         const TensorInfo* info = st_.find(prefix_ + name);
-        const bool borrow = format_ == WeightFormat::BF16 && info != nullptr &&
+        const bool borrow = format_ != WeightFormat::F32 && info != nullptr &&
                             info->dtype == DType::BF16 && info->shape.size() == 2 &&
                             info->shape[0] == rows && info->shape[1] == cols &&
                             reinterpret_cast<std::uintptr_t>(info->data.data()) % 2 == 0;
         if (borrow) {
             dst = Weight::bf16(reinterpret_cast<const std::uint16_t*>(info->data.data()), rows,
                                cols);
+            // Keep the tiny DeltaNet control projections and optional draft
+            // layer in BF16. Only main-model dense matrices use W4A8.
+            if (format_ == WeightFormat::W4A8 && prefix_ == kPrefix && rows >= 64) {
+                if (rows % 4 || cols % 64 || cols > research::Int4Matrix::max_cols) {
+                    error_ = "unsupported W4A8 shape for " + name;
+                    return;
+                }
+                dst = Weight::w4a8(dst.bf16(), scale_);
+            }
+            return;
+        }
+        if (format_ == WeightFormat::W4A8) {
+            error_ = "W4A8 requires matching BF16 weights for " + prefix_ + name;
             return;
         }
         Tensor t;
@@ -58,6 +73,7 @@ class Loader {
   private:
     const Safetensors& st_;
     WeightFormat format_;
+    Int4Scale scale_;
     std::string prefix_ = kPrefix;
     std::string error_;
 };
@@ -96,8 +112,8 @@ void load_mtp(Loader& L, MtpWeights& m, const ModelConfig& c) {
 }  // namespace
 
 Result<ModelWeights> load_weights(const Safetensors& st, const ModelConfig& c,
-                                  WeightFormat format) {
-    Loader L(st, format);
+                                  WeightFormat format, Int4Scale scale) {
+    Loader L(st, format, scale);
     ModelWeights w;
     L.get(w.embed, "embed_tokens.weight", c.vocab, c.hidden);
     L.get(w.final_norm, "norm.weight", {c.hidden});

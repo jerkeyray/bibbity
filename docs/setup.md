@@ -114,6 +114,8 @@ caffeinate -i "$bin" spec-bench "$model" /tmp/ids.txt 128 1
 | `BIBBITY_GEMV_SCHEDULE` | `guided` (default) shrinks final claims, `baseline` keeps the original size, `weighted` also shrinks E-core claims |
 | `BIBBITY_CPU_CLASSES` | logical CPU map for `weighted`, from `python3 scripts/cpu_classes.py`. Missing or invalid maps use guided scheduling |
 | `BIBBITY_TASKS_PER_THREAD` | initial target tasks per thread for single-token GEMV, default 4, maximum 128. Intended for profiling |
+| `BIBBITY_WEIGHTS=w4a8-fit` | experimental INT4 weights with fitted scales and dynamic INT8 inputs. See [quality and speed](notes/int4.md). BF16 remains the default |
+| `BIBBITY_WEIGHTS=w4a8` | same layout with faster peak scaling and higher measured error |
 | `BIBBITY_WEIGHTS=f32` | widen weights to fp32 at load instead of reading bf16 from the mmap |
 | `BIBBITY_MODEL_DIR` | model path for the tests |
 

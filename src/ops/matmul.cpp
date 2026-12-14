@@ -2,6 +2,7 @@
 
 #include "ops/check_shapes.h"
 #include "ops/ops.h"
+#include "research/int4.h"
 
 namespace bibbity::ops {
 
@@ -94,7 +95,13 @@ void linear(ConstTensorView x, ConstTensorView w, TensorView out) {
 
 void linear(ConstTensorView x, const Weight& w, TensorView out) {
     BIBBITY_CHECK(x.rank() == 2 && out.rank() == 2, "linear: x [T, K], out [T, N]");
-    if (w.format() == WeightFormat::F32) {
+    if (w.format() == WeightFormat::W4A8) {
+        BIBBITY_CHECK(x.is_contiguous() && out.is_contiguous() && x.shape(1) == w.cols() &&
+                      out.shape(0) == x.shape(0) && out.shape(1) == w.rows(),
+                      "W4A8 linear needs contiguous [T,K] and [T,N]");
+        check_no_overlap(x, out, "W4A8 linear overlaps input");
+        w.packed().project(x.data(), out.data(), x.shape(0), 0, w.rows());
+    } else if (w.format() == WeightFormat::F32) {
         linear(x, w.f32(), out);
     } else if (x.shape(0) == 1 && g_linear_mode != LinearScope::Mode::Prefill) {
         matvec_bf16(w.bf16(), x.row(0), out.row(0));

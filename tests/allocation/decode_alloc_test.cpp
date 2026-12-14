@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -15,6 +16,7 @@
 #include "loader/safetensors.h"
 #include "model/forward.h"
 #include "model/weights.h"
+#include "model/speculative.h"
 #include "runtime/trace.h"
 #include "state/state.h"
 #include "test_paths.h"
@@ -70,6 +72,45 @@ TEST(DecodeAlloc, DecodeStepAllocatesNothing) {
     }
     trace().enable(false);
     trace().clear();
+}
+
+TEST(DecodeAlloc, PackedVerificationMatchesGreedy) {
+    const std::string dir = test::model_dir();
+    BIBBITY_SKIP_UNLESS_EXISTS(dir + "/config.json");
+    auto cfg = load_config(dir);
+    ASSERT_TRUE(cfg) << cfg.error();
+    auto path = find_checkpoint(dir);
+    ASSERT_TRUE(path) << path.error();
+    auto st = Safetensors::open(path.value());
+    ASSERT_TRUE(st) << st.error();
+    auto loaded = load_weights(st.value(), cfg.value(), WeightFormat::W4A8);
+    ASSERT_TRUE(loaded) << loaded.error();
+    const auto& w = loaded.value();
+    const auto& c = cfg.value();
+    ASSERT_EQ(w.embed.format(), WeightFormat::W4A8);
+    ASSERT_EQ(w.layers.front().delta.in_proj_a.format(), WeightFormat::BF16);
+    auto single = make_state(c, 64);
+    auto batch = make_state(c, 64);
+    auto ws = make_workspace(c, 16, 64);
+    Tensor logits({c.vocab}), all({8, c.vocab});
+    const std::int32_t prompt[] = {760, 6511, 314};
+    prefill(w, c, prompt, single, ws, logits.view());
+    prefill(w, c, prompt, batch, ws, logits.view());
+    const std::int32_t tokens[] = {20, 13, 709, 123, 987, 10, 11, 12};
+    forward_verify(w, c, tokens, batch, ws, all.view());
+    for (int i = 0; i < 8; ++i) {
+        {
+            AllocCounter counter;
+            forward(w, c, {tokens + i, 1}, single, ws, logits.view());
+            EXPECT_EQ(counter.allocs(), 0);
+        }
+        ASSERT_TRUE(std::equal(logits.data(), logits.data() + c.vocab, all.data() + i * c.vocab));
+    }
+    if (w.mtp) {
+        SpeculativeDecoder spec(w, c, 64, 1, Rollback::Replay, DraftLength::Fixed, Drafter::Mtp);
+        spec.prefill(prompt);
+        EXPECT_EQ(spec.generate(24, 248046), generate_greedy(w, c, prompt, 24, 248046));
+    }
 }
 
 }  // namespace

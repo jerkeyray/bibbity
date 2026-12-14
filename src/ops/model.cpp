@@ -7,6 +7,7 @@
 
 #include "ops/check_shapes.h"
 #include "ops/ops.h"
+#include "research/int4.h"
 
 namespace bibbity::ops {
 
@@ -36,16 +37,21 @@ void embedding(const Weight& table, std::span<const std::int32_t> ids, TensorVie
         embedding(table.f32(), ids, out);
         return;
     }
-    const Bf16Matrix t = table.bf16();
+
     BIBBITY_CHECK(out.rank() == 2 && out.is_contiguous(), "embedding: out [T, H], contiguous");
     BIBBITY_CHECK(out.shape(0) == static_cast<std::int64_t>(ids.size()),
                   "embedding: out needs one row per id");
-    BIBBITY_CHECK(out.shape(1) == t.cols, "embedding: out row length must equal table's");
+    BIBBITY_CHECK(out.shape(1) == table.cols(), "embedding: out row length must equal table's");
     for (std::size_t i = 0; i < ids.size(); ++i) {
         const std::int64_t id = ids[i];
-        BIBBITY_CHECK(id >= 0 && id < t.rows, "embedding: token id out of range");
+        BIBBITY_CHECK(id >= 0 && id < table.rows(), "embedding: token id out of range");
+        float* dst = out.data() + static_cast<std::int64_t>(i) * table.cols();
+        if (table.format() == WeightFormat::W4A8) {
+            table.packed().unpack_row(id, dst);
+            continue;
+        }
+        const auto t = table.bf16();
         const std::uint16_t* src = t.data + id * t.cols;
-        float* dst = out.data() + static_cast<std::int64_t>(i) * t.cols;
         for (std::int64_t h = 0; h < t.cols; ++h) dst[h] = bf16_to_float(src[h]);
     }
 }
