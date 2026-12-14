@@ -32,3 +32,4 @@ The notes below follow the engine from basic operations to end-to-end experiment
 **Quantization**
 
 15. [Four-bit CPU projections](int4.md) compares packed W4A8 and BF16 on the same checkpoint.
+16. [Against llama.cpp on the same CPU](llama-cpp.md): paired 4-bit and BF16 runs with identical token IDs
