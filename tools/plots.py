@@ -1,4 +1,4 @@
-"""Draws the charts in README.md and docs/notes from measured results.
+"""Draws the charts in README.md and docs from measured results.
 
 Every number below was measured on the M5 by the engine's benchmarks and
 experiments (bibbity bench-decode, the prefix-cache sweeps, the paired
@@ -344,8 +344,70 @@ def bandwidth_threads(theme, t):
     save(fig, "bandwidth-threads", theme)
 
 
-CHARTS = [sustained_decode, spin_contention, decode_vs_context, decode_history, prefix_eviction, prefix_placement,
-          spec_speedup, state_vs_kv, bandwidth_threads]
+# --- Experiment log ----------------------------------------------------------
+def read_chains(theme, t):
+    # notes/machine.md. Four sums were recorded to the nearest GiB/s.
+    fig, ax = figure(t, h=3.1)
+    x = np.arange(4)
+    for offset, values, name, color in [
+        (-0.17, [7.94, 27, 59, 96], "64 KiB · L1", t["series"][0]),
+        (0.17, [7.81, 27, 56, 64], "1 GiB · RAM", t["series"][2]),
+    ]:
+        ax.bar(x + offset, values, width=0.3, label=name, color=color)
+        for pos, value in zip(x + offset, values):
+            ax.text(pos, value + 2, f"{value:g}", ha="center", color=color, fontsize=10)
+    ax.set_xticks(x, ["1 sum", "4 sums", "8 sums", "16 sums"])
+    ax.set_ylim(0, 110)
+    legend(ax, t, loc="upper left", ncol=2)
+    title(fig, ax, t, "At 16 sums, L1 pulled 32 GiB/s ahead",
+          "Single-thread read throughput in GiB/s  ·  Higher is faster")
+    save(fig, "read-chains", theme)
+
+
+def paired_points(theme, t, name, main, sub, rows, series, limits, ticks, fmt):
+    fig, ax = figure(t, h=0.52 * len(rows) + 1.35)
+    y = np.arange(len(rows))[::-1]
+    ax.yaxis.grid(False)
+    ax.xaxis.grid(True, color=t["grid"], linewidth=0.6, linestyle=(0, (3, 4)))
+    ax.set_yticks(y, [row[0] for row in rows])
+    ax.set_xticks(ticks)
+    ax.set_xlim(*limits)
+    ax.set_ylim(-0.6, len(rows))
+    for pos, (_, a, b) in zip(y, rows):
+        ax.plot([a, b], [pos, pos], color=t["grid"], lw=4, solid_capstyle="round")
+    for i, (label, marker, color) in enumerate(zip(series, ["s", "o"], t["series"][1::-1])):
+        values = [row[i + 1] for row in rows]
+        ax.scatter(values, y, label=label, marker=marker, color=color, s=58, zorder=3)
+        for pos, row, value in zip(y, rows, values):
+            left = value < row[2 - i]
+            ax.annotate(format(value, fmt), (value, pos), xytext=(-9 if left else 9, 0),
+                        textcoords="offset points", va="center", ha="right" if left else "left",
+                        color=color, fontsize=10, fontweight="bold")
+    legend(ax, t, loc="upper left", ncol=2, borderaxespad=0, handletextpad=0.2)
+    title(fig, ax, t, main, sub)
+    save(fig, name, theme)
+
+
+def draft_choice(theme, t):
+    # notes/speculative-decoding.md, same pool for both policies.
+    paired_points(theme, t, "draft-choice", "Adaptive drafting won on the edit",
+                  "Speedup over greedy decode  ·  8 threads  ·  32K draft vocabulary",
+                  [("Chat", 1.35, 1.42), ("Code", 1.48, 1.53), ("Edit", 2.34, 1.77)],
+                  ["Adaptive lookup + MTP", "One MTP token"], (1, 2.55),
+                  np.arange(1, 2.51, 0.25), ".2f")
+
+
+def guided_decode(theme, t):
+    # notes/decode-accounting.md, sustained five-round sweep.
+    paired_points(theme, t, "guided-decode", "Guided scheduling raised all four medians",
+                  "Median tokens/s  ·  Five runs per setting  ·  Added load is one busy CPU loop",
+                  [("8 threads · no load", 67.7, 69.7), ("8 threads · loaded", 66.3, 69.3),
+                   ("9 threads · no load", 69.9, 72.6), ("9 threads · loaded", 68.0, 70.0)],
+                  ["Fixed claims", "Guided claims"], (65, 74), range(65, 75), ".1f")
+
+
+CHARTS = [read_chains, draft_choice, guided_decode, sustained_decode, spin_contention,
+          decode_vs_context, decode_history, prefix_eviction, prefix_placement, spec_speedup, state_vs_kv, bandwidth_threads]
 
 if __name__ == "__main__":
     plt.rcParams["svg.fonttype"] = "none"

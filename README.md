@@ -2,7 +2,7 @@
 
 **A C++20 inference engine for Qwen3.5-0.8B on Apple Silicon CPUs.** Run a streaming terminal chat, inspect the cost of a token, or experiment with how a hybrid language model remembers and revises text.
 
-[Setup](docs/setup.md) · [Performance](docs/notes/decode-accounting.md) · [Research notes](docs/notes/README.md) · [Machine profile](docs/machine-profile.md)
+[Setup](docs/setup.md) · [Performance](docs/notes/decode-accounting.md) · [Experiment log](docs/experiment-log.md) · [Research notes](docs/notes/README.md) · [Machine profile](docs/machine-profile.md)
 
 ## Run it
 

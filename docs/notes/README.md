@@ -2,6 +2,8 @@
 
 Start with [decode accounting](decode-accounting.md) for the current performance measurements, [prefix caching](prefix-caching.md) for the cost of saving recurrent state, or [speculative decoding](speculative-decoding.md) for how to undo a rejected draft.
 
+Read the [experiment log](../experiment-log.md) for the story in commit order, including the dead ends and the measurements that changed our minds.
+
 The notes below follow the engine from basic operations to end-to-end experiments. Earlier measurements describe the implementation at each stage.
 
 **Foundations**
