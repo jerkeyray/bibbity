@@ -89,4 +89,83 @@ inline void delta_rule_step(float* __restrict S, const float* __restrict k,
     }
 }
 
+// The same recurrence over a run of tokens, for columns [j0, j0 + 4 * W) of one head.
+// Column j of S only ever meets column j of v, recall, delta and o, so column blocks are
+// independent and can run on different threads. Within the block, token t's write and read
+// share one sweep over S with token t + 1's decay and recall, and the per-token vectors stay
+// in registers. Every value goes through the same operations in the same order as
+// delta_rule_step, so for finite inputs the state and outputs are bit-identical to calling
+// it token by token (NaN payload bits may differ).
+//
+// Token t's inputs: k + t * k_stride (Dk floats), q likewise, v + t * v_stride, decay and
+// beta at t * g_stride; o + t * v_stride receives Dv floats (only this block's columns).
+template <int W>
+inline void delta_rule_columns(float* __restrict S, std::int64_t Dk, std::int64_t Dv,
+                               std::int64_t j0, std::int64_t T, const float* __restrict k,
+                               const float* __restrict q, std::int64_t k_stride,
+                               const float* __restrict v, float* __restrict o,
+                               std::int64_t v_stride, const float* __restrict decay,
+                               const float* __restrict beta, std::int64_t g_stride) {
+#pragma clang fp contract(off)
+    float* const base = S + j0;
+    float32x4_t rc[W];
+    {
+        // Token 0: decay and recall.
+        const float32x4_t d = vdupq_n_f32(decay[0]);
+        for (int c = 0; c < W; ++c) rc[c] = vdupq_n_f32(0.0f);
+        for (std::int64_t i = 0; i < Dk; ++i) {
+            float* row = base + i * Dv;
+            const float32x4_t ki = vdupq_n_f32(k[i]);
+            for (int c = 0; c < W; ++c) {
+                const float32x4_t decayed = vmulq_f32(vld1q_f32(row + 4 * c), d);
+                vst1q_f32(row + 4 * c, decayed);
+                rc[c] = vfmaq_f32(rc[c], decayed, ki);
+            }
+        }
+    }
+    for (std::int64_t t = 0; t < T; ++t) {
+        const float* vt = v + t * v_stride + j0;
+        const float32x4_t b = vdupq_n_f32(beta[t * g_stride]);
+        float32x4_t delta[W], out[W];
+        for (int c = 0; c < W; ++c) {
+            delta[c] = vmulq_f32(vsubq_f32(vld1q_f32(vt + 4 * c), rc[c]), b);
+            out[c] = vdupq_n_f32(0.0f);
+            rc[c] = vdupq_n_f32(0.0f);
+        }
+        const float* kt = k + t * k_stride;
+        const float* qt = q + t * k_stride;
+        if (t + 1 < T) {
+            // Write and read for token t, then decay and recall for token t + 1.
+            const float* kn = kt + k_stride;
+            const float32x4_t d = vdupq_n_f32(decay[(t + 1) * g_stride]);
+            for (std::int64_t i = 0; i < Dk; ++i) {
+                float* row = base + i * Dv;
+                const float32x4_t ki = vdupq_n_f32(kt[i]);
+                const float32x4_t qi = vdupq_n_f32(qt[i]);
+                const float32x4_t kni = vdupq_n_f32(kn[i]);
+                for (int c = 0; c < W; ++c) {
+                    const float32x4_t updated = vfmaq_f32(vld1q_f32(row + 4 * c), ki, delta[c]);
+                    out[c] = vfmaq_f32(out[c], updated, qi);
+                    const float32x4_t decayed = vmulq_f32(updated, d);
+                    vst1q_f32(row + 4 * c, decayed);
+                    rc[c] = vfmaq_f32(rc[c], decayed, kni);
+                }
+            }
+        } else {
+            for (std::int64_t i = 0; i < Dk; ++i) {
+                float* row = base + i * Dv;
+                const float32x4_t ki = vdupq_n_f32(kt[i]);
+                const float32x4_t qi = vdupq_n_f32(qt[i]);
+                for (int c = 0; c < W; ++c) {
+                    const float32x4_t updated = vfmaq_f32(vld1q_f32(row + 4 * c), ki, delta[c]);
+                    vst1q_f32(row + 4 * c, updated);
+                    out[c] = vfmaq_f32(out[c], updated, qi);
+                }
+            }
+        }
+        float* ot = o + t * v_stride + j0;
+        for (int c = 0; c < W; ++c) vst1q_f32(ot + 4 * c, out[c]);
+    }
+}
+
 }  // namespace bibbity::layers

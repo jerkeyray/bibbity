@@ -24,6 +24,11 @@ float softplus(float x) {
 // HF's l2norm uses this eps, hardcoded (not config.rms_norm_eps, though both are 1e-6).
 constexpr float kL2Eps = 1e-6f;
 
+// Columns of a head's state per recurrence task (four NEON registers per row).
+constexpr std::int64_t kColumnBlock = 16;
+// Calls with at most this many tokens keep one task per head.
+constexpr std::int64_t kColumnMinTokens = 8;
+
 }  // namespace
 
 void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTensorView x,
@@ -107,37 +112,55 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
         }
     }
 
-    // 3. Keep each head's state hot across the chunk. Only its task touches that
-    //    head's state, scratch, output and log entries, and tokens stay in order.
+    // 3. The recurrence. Columns of each head's state are independent, so tasks own a
+    //    block of columns of one head and walk every token in order. Logging the inputs
+    //    for replay is done once per head, by its first block.
     const TensorView o = arena.alloc({T, H, Dv});
-    const TensorView recall = arena.alloc({H, Dv});
     const std::int64_t log_slots = state.log.empty() ? 0 : state.log.shape(0);
     {
-        // Each token reads and writes all of S twice: 16 heads x 128 x 128 x 4 B = 1 MiB, x 4.
-        BIBBITY_TRACE("dnet.recurrence", 4 * T * H * Dk * Dv * 4);
-        auto run_head = [&](int h) {
-            float* S = state.s.data() + h * Dk * Dv;
-            float* rc = recall.data() + h * Dv;
-            for (std::int64_t t = 0; t < T; ++t) {
-                const std::int64_t th = t * H + h;
-                const float* kt = k.data() + th * Dk;
-                const float* qt = q.data() + th * Dk;
-                const float* vt = v.data() + th * Dv;
-                const float dec = decay.data()[th];
-                const float bt = beta.data()[th];
-                if (log_slots > 0) {
+        // Decode and verification (a few tokens), shapes that don't split into whole blocks
+        // and shapes with more blocks than the pool can index run one task per head with the
+        // token-at-a-time step: for one token, 128 small tasks cost more than they save.
+        constexpr std::int64_t kMaxTasks = 65535;
+        const bool columns = T > kColumnMinTokens && Dv % kColumnBlock == 0 &&
+                             H * (Dv / kColumnBlock) <= kMaxTasks;
+        const std::int64_t blocks = columns ? Dv / kColumnBlock : 1;
+        // S (16 heads x 128 x 128 x 4 B = 1 MiB here) is read and written once per sweep:
+        // T + 1 sweeps on the fused path, two per token on the step path.
+        const std::int64_t sweeps = columns ? T + 1 : 2 * T;
+        BIBBITY_TRACE("dnet.recurrence", 2 * sweeps * H * Dk * Dv * 4);
+        const TensorView recall = columns ? TensorView() : arena.alloc({H, Dv});
+        auto run_block = [&](int task) {
+            const std::int64_t h = task / blocks;
+            const std::int64_t j0 = (task % blocks) * kColumnBlock;
+            if (log_slots > 0 && j0 == 0) {
+                for (std::int64_t t = 0; t < T; ++t) {
                     // Record this token's inputs for replay: (k, v, decay, beta).
+                    const std::int64_t th = t * H + h;
                     const std::int64_t slot = (state.logged + t) % log_slots;
                     float* e = state.log.data() + (slot * H + h) * (Dk + Dv + 2);
-                    std::copy_n(kt, Dk, e);
-                    std::copy_n(vt, Dv, e + Dk);
-                    e[Dk + Dv] = dec;
-                    e[Dk + Dv + 1] = bt;
+                    std::copy_n(k.data() + th * Dk, Dk, e);
+                    std::copy_n(v.data() + th * Dv, Dv, e + Dk);
+                    e[Dk + Dv] = decay.data()[th];
+                    e[Dk + Dv + 1] = beta.data()[th];
                 }
-                delta_rule_step(S, kt, vt, dec, bt, qt, o.data() + th * Dv, rc, Dk, Dv);
             }
+            if (!columns) {
+                float* S = state.s.data() + h * Dk * Dv;
+                for (std::int64_t t = 0; t < T; ++t) {
+                    const std::int64_t th = t * H + h;
+                    delta_rule_step(S, k.data() + th * Dk, v.data() + th * Dv,
+                                    decay.data()[th], beta.data()[th], q.data() + th * Dk,
+                                    o.data() + th * Dv, recall.data() + h * Dv, Dk, Dv);
+                }
+                return;
+            }
+            delta_rule_columns<kColumnBlock / 4>(
+                state.s.data() + h * Dk * Dv, Dk, Dv, j0, T, k.data() + h * Dk,
+                q.data() + h * Dk, H * Dk, v.data() + h * Dv, o.data() + h * Dv, H * Dv,
+                decay.data() + h, beta.data() + h, H);
         };
-        sched::pool().run(static_cast<int>(H), run_head, {"deltanet", 0, 0});
+        sched::pool().run(static_cast<int>(H * blocks), run_block, {"deltanet", H, Dv});
         state.logged += T;
     }
 

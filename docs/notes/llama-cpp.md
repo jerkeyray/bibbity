@@ -56,11 +56,14 @@ Profiling 4-bit prefill of 1,024 tokens (`bench/micro/int4_prefill.cpp`, per-op 
 | SiLU, sigmoid and multiply split across the pool above 64K elements | 809 |
 | L2 and RMS norms split by rows across the pool | 873 |
 | SMMLA projection path for calls of more than eight tokens | 963 |
+| DeltaNet recurrence split by state columns, one sweep per token | 1,022 |
 
 - SiLU already used Accelerate's vectorized exp, but it ran on one thread between eight-thread projections. It cost 91 ms in the FFN and about 15 ms per pass over DeltaNet's qkv.
 - Each norm row sums squares in a single dependency chain, which runs at add latency. Changing that order would change results. Splitting whole rows across threads keeps each row's order, so outputs stay bit-identical.
 - The SMMLA path unpacks each weight tile once per eight tokens instead of once per token. It pairs rows with a 64-bit zip in registers, so the stored tile layout and decode stay unchanged. It quantizes activations once per 64 tokens in parallel and interleaves them in token pairs. Integer sums are exact and the float scale-and-accumulate runs in the same group order, so every output equals the single-token result bit for bit. Calls of up to eight tokens, which is what speculative verification uses, keep the streaming kernel.
 - On an Apple M5 performance core SMMLA issues at about half the rate of SDOT (8.3 vs 14.2 G instr/s), so peak MACs rise only from 227 to 266 G/s per core. The projections reached 887 GMAC/s on eight threads, up from 714. Most of what remains is outside NEON's reach.
+- Column j of a DeltaNet head's state only meets column j of the value, recall, delta and output, so the recurrence can split each head into 16-column blocks: 128 tasks instead of 16, which balances performance and efficiency cores. Inside a block, token t's write and read share one sweep over the state with token t + 1's decay and recall, and the per-token vectors stay in registers. Every value takes the same operations in the same order as the one-token step, so for finite inputs state and outputs stay bit-identical and replay stays exact. The recurrence fell from 160 to 87 ms. Calls of eight tokens or fewer keep one task per head, because splitting a single token cost decode about 3%.
+- Splitting the per-token DeltaNet preparation and the causal conv across threads saved 37 ms in those ops but slowed the recurrence that reads their output by about as much. The two clusters have separate L2 caches, so data written by efficiency-core threads had to cross clusters. Those ops stayed on one thread.
 
 Paired rerun against the pure Q4_0 file, same protocol. Both engines' decode was 4–5% lower than in the first run, so compare within a row.
 
@@ -69,7 +72,16 @@ Paired rerun against the pure Q4_0 file, same protocol. Both engines' decode was
 | 64 | **993** | 978 | **204.0** | 183.1 |
 | 1,024 | 926 | **980** | **187.2** | 154.5 |
 
-Bibbity's picks matched the first run exactly at both lengths. What remains of the 1K prefill time is mostly the per-head DeltaNet recurrence (160 ms) and attention (120 ms), neither of which yet uses chunked matrix forms.
+Bibbity's picks matched the first run exactly at both lengths.
+
+After the recurrence change, same protocol again (the machine was busier, so both engines ran slower):
+
+| Prompt | Bibbity prefill | llama.cpp prefill | Bibbity decode | llama.cpp decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | **1,028** | 952 | **200.4** | 174.6 |
+| 1,024 | 956 | 948 | **186.8** | 153.2 |
+
+Prefill now leads at 64 tokens and is level at 1,024. Picks again matched the first run. Of what remains outside the projections, attention is the largest at about 120 ms. It computes one query at a time in a fixed block order, so a token gets the same bits whether it is decoded alone or inside a prefill. A matrix-multiply form would be faster but would give up that property.
 
 ## Limits
 
