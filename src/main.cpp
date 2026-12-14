@@ -375,16 +375,28 @@ int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t st
     std::fprintf(stderr, "threads %d, spin %lld us, ctx %lld\n", pool.size(),
                  static_cast<long long>(sched::spin_us()), static_cast<long long>(ctx));
 
+    using Policy = sched::ThreadPool::Policy;
+    const auto policy = pool.gemv_policy();
+    const char* mode = policy == Policy::weighted ? "weighted" :
+                       policy == Policy::guided ? "guided" : "baseline";
+    std::fprintf(stderr, "GEMV schedule %s\n", mode);
+
+    // Nearest-rank percentile for a nonempty window of step latencies.
+    auto sorted_p95 = [](const std::vector<double>& v) {
+        return v[v.size() - 1 - v.size() / 20];
+    };
     if (seconds > 0) {
         // Sustained: one line per window of ~5 s.
-        std::printf("| t (s) | tok/s | ms/token |\n| --- | --- | --- |\n");
+        std::printf("| t (s) | tok/s | ms/token | p95 ms |\n| --- | --- | --- | --- |\n");
+        std::vector<double> samples;
+        samples.reserve(1024);
         const auto start = Clock::now();
         auto win = start;
-        std::int64_t n = 0;
         std::int64_t since_rewind = 0;
         for (;;) {
+            const auto t0 = Clock::now();
             step();
-            ++n;
+            samples.push_back(ms_since(t0));
             if (++since_rewind == kRewind) {
                 rewind();
                 since_rewind = 0;
@@ -393,10 +405,13 @@ int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t st
             const double elapsed = ms_since(start);
             const bool finished = elapsed >= seconds * 1e3;
             if (w >= 5000.0 || finished) {
-                std::printf("| %.2f | %.1f | %.2f |\n", elapsed / 1e3,
-                            static_cast<double>(n) / (w / 1e3), w / static_cast<double>(n));
+                const auto n = static_cast<double>(samples.size());
+                std::sort(samples.begin(), samples.end());
+                const double p95 = sorted_p95(samples);
+                std::printf("| %.2f | %.1f | %.2f | %.2f |\n", elapsed / 1e3,
+                            n / (w / 1e3), w / n, p95);
                 std::fflush(stdout);
-                n = 0;
+                samples.clear();
                 win = Clock::now();
                 if (finished) break;
             }
@@ -432,7 +447,7 @@ int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t st
         trace().enable(false);
         pool.enable_stats(false);
     };
-    auto median = [](std::vector<double> v) {
+    auto median = [](std::vector<double>& v) {
         std::sort(v.begin(), v.end());
         return (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2;
     };
@@ -442,6 +457,7 @@ int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t st
     std::vector<double> inst;
     timed(true, inst);
     const double clean_ms = median(clean);
+    const double p95 = sorted_p95(clean);  // median() sorted the samples
     const double inst_ms = median(inst);
     const sched::ThreadPool::Stats ps = pool.stats();
 
@@ -466,6 +482,7 @@ int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t st
                 static_cast<long long>(sched::spin_us()));
     std::printf("  clean        %7.2f ms/token median  %6.2f tok/s  %6.1f GB/s over %.3f GB\n",
                 clean_ms, 1e3 / clean_ms, gb / (clean_ms / 1e3), gb);
+    std::printf("  p95          %7.2f ms/token clean\n", p95);
     std::printf("  instrumented %7.2f ms/token median  (%+.1f%% vs clean)\n", inst_ms,
                 100.0 * (inst_ms / clean_ms - 1.0));
     std::printf("  breakdown    %7.2f ms/token instrumented mean\n", tok_ms);
@@ -482,6 +499,16 @@ int cmd_profile_decode(const std::string& dir, std::int64_t ctx, std::int64_t st
                         : 0.0);
     std::printf("    thread-busy  %7.2f ms of %.2f available (%.0f%%)\n", busy_ms,
                 run_ms * pool.size(), run_ms > 0 ? 100.0 * busy_ms / (run_ms * pool.size()) : 0.0);
+    std::printf("    job shape       jobs/token  claims/job   run us/token   wait us/token\n");
+    for (const auto& b : pool.breakdown()) {
+        if (!b.jobs) break;
+        const double jobs = static_cast<double>(b.jobs);
+        std::printf("    %-9s %6lldx%-5lld %6.1f %9.1f %13.1f %14.1f\n", b.shape.op,
+                    static_cast<long long>(b.shape.rows), static_cast<long long>(b.shape.cols),
+                    jobs / per, static_cast<double>(b.tasks) / jobs,
+                    static_cast<double>(b.run_ns) / 1e3 / per,
+                    static_cast<double>(b.tail_ns) / 1e3 / per);
+    }
     std::printf("  outside pool %7.2f ms   (calling thread alone)\n", tok_ms - run_ms);
     // Context switches of the whole process (all threads): involuntary means the scheduler
     // took the core away, voluntary means a thread blocked (a worker going to sleep).

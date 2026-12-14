@@ -161,7 +161,7 @@ void attend(ConstTensorView q, const KVCache& cache, std::int64_t P, TensorView 
             }
             finish(run, G, D, po + t * H * D + g * G * D);
         };
-        pool.run(static_cast<int>(T * KV), task);
+        pool.run(static_cast<int>(T * KV), task, {"attention", 0, 0});
         return;
     }
 
@@ -187,7 +187,7 @@ void attend(ConstTensorView q, const KVCache& cache, std::int64_t P, TensorView 
         block_partial(pq + (t * H + g * G) * D, G, D, cache, g, s0,
                       std::min(S, s0 + kAttendBlock), scale, part(t, g, b));
     };
-    pool.run(static_cast<int>(items), task);
+    pool.run(static_cast<int>(items), task, {"attention", 0, 0});
     for (std::int64_t t = 0; t < T; ++t) {
         for (std::int64_t g = 0; g < KV; ++g) {
             const Partial run = part(t, g, 0);

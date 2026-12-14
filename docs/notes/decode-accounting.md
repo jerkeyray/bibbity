@@ -92,4 +92,58 @@ E cores handled 37.7% of tasks but finished last disproportionately often. For t
 
 The [short sweep](../../scripts/decode_sweep.sh) used 128 steps with ten seconds of rest between runs. The sustained sweep cycled through seven, eight and nine threads three times, with six seconds of rest. Both included the caller.
 
-Try `BIBBITY_THREADS=9` for short-context generation on a quiet 10-core machine. Eight remains the general default to leave headroom for other work. The busy-loop experiment compared eight and ten, so nine’s behavior under competing load remains unmeasured.
+Try `BIBBITY_THREADS=9` for short-context generation on a quiet 10-core machine. Eight remains the general default to leave headroom for other work. The earlier busy-loop experiment compared eight and ten. The sustained comparison below includes nine under competing load.
+
+## Smaller claims near the end of a GEMV
+
+A baseline eight-thread profile attributed 621 µs/token of caller wait to the 48 gate and up projections (3,584 × 1,024), and 370 µs to the 18 DeltaNet QKV projections (6,144 × 1,024). Together they accounted for 61% of 1.62 ms/token of wait. The output head took the most wall time for a single job but contributed only 101 µs/token of wait.
+
+The guided and weighted schedules apply to single-token GEMVs whose usual claim covers at least 64 rows. For a 3,584-row projection at eight threads, the baseline is 32 claims of 112 rows. Both schedules divide the matrix into 64 units of 56 rows.
+
+- **Guided** takes two units per claim until at most 16 units remain, then one. That gives 24 large claims and 16 small ones. Fast workers naturally return for more work.
+- **Weighted** also gives E cores one unit throughout the job. Each participating thread samples its logical CPU once when it starts draining the job. Migration can make that hint stale. Every worker can still claim work, and the shared counter assigns each unit exactly once.
+
+Use the local device tree to supply the CPU map. A missing or malformed map falls back to guided scheduling. The profiler prints the effective policy on stderr.
+
+```bash
+export BIBBITY_CPU_CLASSES="$(python3 scripts/cpu_classes.py)"
+BIBBITY_THREADS=8 BIBBITY_SPIN_US=50 SWEEP_ARGS="--ctx 64 --steps 128" \
+  scripts/decode_sweep.sh 3 1 BIBBITY_GEMV_SCHEDULE=baseline \
+  BIBBITY_GEMV_SCHEDULE=guided BIBBITY_GEMV_SCHEDULE=weighted
+```
+
+The short experiment rotated the first policy each repetition, with one second of rest before each run. Each value is the median of three runs at context 64, 128 steps, four target tasks per thread and 50 µs spin. The competing process was one `yes >/dev/null`. The thread counts and load conditions ran in separate blocks. Compare policies within each block. Rates use clean median latency, with weight bandwidth as a percentage of 129 GB/s in parentheses. Caller wait comes from the instrumented pass.
+
+| Threads | Added load | Baseline tok/s | Guided tok/s | Weighted tok/s | Caller wait, ms/token (same order) |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 8 | None | 68.45 (79.6%) | 70.28 (81.7%) | 70.03 (81.4%) | 1.621 / 0.766 / 0.788 |
+| 8 | One process | 66.75 (77.6%) | 70.06 (81.5%) | 69.87 (81.2%) | 2.100 / 1.024 / 1.040 |
+| 9 | None | 70.51 (82.0%) | 73.04 (84.9%) | 72.99 (84.9%) | 1.882 / 1.079 / 1.026 |
+| 9 | One process | 67.98 (79.0%) | 70.32 (81.8%) | 70.22 (81.7%) | 2.189 / 1.534 / 1.492 |
+
+Guided gained 2.7–5.0% over baseline. Explicit weighting finished within 0.4% of guided in each block. At eight threads with competing work, clean p95 fell from 15.35 to 14.44 ms with guided scheduling. The reduction in caller wait exceeds the improvement in total step time because the caller also picks up smaller tasks.
+
+## Sustained scheduling comparison
+
+**Guided scheduling is the default for single-token GEMV.** At eight threads it beat fixed-size claims in all five paired runs with no added load and all five with one competing CPU loop. Median throughput rose 3.0% and 4.5% respectively. Explicit E-core weighting provided no further gain.
+
+Run `caffeinate -i python3 scripts/sustained_decode.py > windows.csv` from the repository root with the release build and bf16 weights. The [sweep](../../scripts/sustained_decode.py) ran on AC power at context 64 and 50 µs spin. Each configuration occupied every position once across five rounds, alternating the order of load conditions. Runs lasted 30 seconds with one second of rest before each. The competing process ran a Python busy loop on one thread.
+
+Discard the first five-second window. For throughput and step p95, take the median of the remaining five window values and then the median across runs. The low column is the slowest retained window across all five runs. Bandwidth counts 1.50 GB of weights per token against 129 GB/s.
+
+| Added load | Threads | Policy | Tokens/s | Bandwidth | Low tokens/s | Step p95 (ms) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| None | 8 | Baseline | 67.7 | 78.7% | 66.8 | 14.97 |
+| None | 8 | Guided | 69.7 | 81.0% | 69.1 | 14.49 |
+| None | 8 | Weighted | 69.5 | 80.8% | 65.9 | 14.52 |
+| None | 9 | Baseline | 69.9 | 81.3% | 68.8 | 14.51 |
+| None | 9 | Guided | 72.6 | 84.4% | 72.2 | 14.01 |
+| One loop | 8 | Baseline | 66.3 | 77.1% | 63.6 | 15.45 |
+| One loop | 8 | Guided | 69.3 | 80.6% | 69.0 | 14.76 |
+| One loop | 8 | Weighted | 69.2 | 80.5% | 68.3 | 14.81 |
+| One loop | 9 | Baseline | 68.0 | 79.1% | 65.1 | 15.03 |
+| One loop | 9 | Guided | 70.0 | 81.4% | 69.4 | 14.67 |
+
+Nine guided threads led eight by 4.2% without added load and 1.0% with one busy loop. Eight remains the general default to leave two cores available. The test measured decode speed under one competing process. It did not measure the responsiveness of other applications or heavier contention.
+
+A separate eight-thread check at context 4,096 used the median of three 128-step profiles per condition. Without added load, baseline reached 61.39 tokens/s (71.4%) and guided reached 62.77 (73.0%). With one busy loop, baseline reached 60.40 (70.2%) and guided reached 63.03 (73.3%). Loaded guided runs varied from 61.04 to 63.15 tokens/s. These short checks do not establish sustained long-context performance.

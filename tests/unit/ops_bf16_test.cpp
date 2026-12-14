@@ -15,6 +15,7 @@
 #include "runtime/tensor.h"
 #include "runtime/weight.h"
 #include "sample/rng.h"
+#include "sched/thread_pool.h"
 
 namespace bibbity {
 namespace {
@@ -66,6 +67,27 @@ const Shape kShapes[] = {
     {1, 1},     {3, 5},      {5, 17},     {13, 33},    {31, 255},   {17, 1023},
     {4099, 1024}, {3584, 1024}, {1024, 3584}, {6144, 1024}, {16, 1024}, {1024, 2048},
 };
+
+TEST(OpsBf16, ParallelMatvecMatchesSerialAcrossSplitBoundary) {
+    const int original = sched::pool().size();
+    Rng rng(57);
+    for (const Shape s : {Shape{959, 257}, Shape{961, 257}, Shape{3585, 1023}}) {
+        const Weights w(s.n, s.k, rng);
+        const Tensor x = random_floats({s.k}, rng);
+        Tensor want({s.n});
+        Tensor got({s.n});
+        sched::set_threads(1);
+        ops::matvec_fast(w.f32.view(), x.view(), want.view());
+        sched::set_threads(4);
+        std::int64_t at = 0;
+        ops::matvec_fast(w.f32.view(), x.view(), got.view());
+        EXPECT_TRUE(bit_equal(got.data(), want.data(), s.n, &at)) << "fp32 row " << at;
+        got = Tensor({s.n});
+        ops::matvec_bf16(w.view(s.n, s.k), x.view(), got.view());
+        EXPECT_TRUE(bit_equal(got.data(), want.data(), s.n, &at)) << "bf16 row " << at;
+    }
+    sched::set_threads(original);
+}
 
 TEST(OpsBf16, MatvecEqualsFp32BitForBit) {
     Rng rng(11);

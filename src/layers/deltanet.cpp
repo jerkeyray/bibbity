@@ -137,7 +137,7 @@ void deltanet_forward(const DeltaNetWeights& w, const ModelConfig& c, ConstTenso
                 delta_rule_step(S, kt, vt, dec, bt, qt, o.data() + th * Dv, rc, Dk, Dv);
             }
         };
-        sched::pool().run(static_cast<int>(H), run_head);
+        sched::pool().run(static_cast<int>(H), run_head, {"deltanet", 0, 0});
         state.logged += T;
     }
 

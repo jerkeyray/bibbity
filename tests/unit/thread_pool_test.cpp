@@ -27,6 +27,58 @@ void expect_each_once(ThreadPool& pool, int n) {
     }
 }
 
+TEST(ThreadPool, ClaimWidthTracksRemainingWorkAndCore) {
+    using P = ThreadPool::Policy;
+    for (bool efficiency : {false, true}) {
+        EXPECT_EQ(ThreadPool::claim_width(P::single, efficiency, 17, 8), 1);
+        EXPECT_EQ(ThreadPool::claim_width(P::guided, efficiency, 17, 8), 2);
+        EXPECT_EQ(ThreadPool::claim_width(P::weighted, efficiency, 17, 8),
+                  efficiency ? 1 : 2);
+        for (int left : {16, 1}) {
+            EXPECT_EQ(ThreadPool::claim_width(P::guided, efficiency, left, 8), 1);
+            EXPECT_EQ(ThreadPool::claim_width(P::weighted, efficiency, left, 8), 1);
+        }
+    }
+}
+
+TEST(ThreadPool, RangeJobsAlternateWithOrdinaryJobs) {
+    using P = ThreadPool::Policy;
+    for (int threads : {1, 4}) {
+        ThreadPool pool(threads);
+        for (int round = 0; round < 100; ++round) {
+            const int n = round == 0 ? 65535 : round % 70;
+            const bool timed = (round & 2) == 0;
+            pool.enable_stats(timed);
+            pool.reset_stats();
+            std::vector<std::atomic<int>> hits(static_cast<std::size_t>(n));
+            std::vector<int> result(static_cast<std::size_t>(n));
+            std::atomic<int> claims{0};
+            auto range = [&](int begin, int end) {
+                if (begin == 0) std::this_thread::yield();
+                ASSERT_GE(begin, 0);
+                ASSERT_LE(end, n);
+                ASSERT_GT(end, begin);
+                ++claims;
+                for (int i = begin; i < end; ++i) {
+                    const auto slot = static_cast<std::size_t>(i);
+                    if (++hits[slot] == 1) result[slot] = i + 1;
+                }
+            };
+            if (round == 30) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            pool.run_ranges(n, range, {"test", n, 0}, round % 2 ? P::guided : P::weighted);
+            for (int i = 0; i < n; ++i) {
+                const auto slot = static_cast<std::size_t>(i);
+                ASSERT_EQ(hits[slot].load(), 1);
+                ASSERT_EQ(result[slot], i + 1);
+            }
+            const int measured = timed && threads > 1 && n > 1 ? claims.load() : 0;
+            EXPECT_EQ(pool.stats().tasks, measured);
+            EXPECT_EQ(pool.breakdown()[0].tasks, measured);
+            expect_each_once(pool, 19);
+        }
+    }
+}
+
 TEST(ThreadPool, EachTaskRunsOnce) {
     for (int threads : {1, 2, 4, 10}) {
         ThreadPool pool(threads);

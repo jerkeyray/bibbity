@@ -182,16 +182,30 @@ void gemv(const typename L::T* pw, std::int64_t n, std::int64_t k, const float* 
         rows<L>(pw, px, k, py, 0, n);
         return;
     }
-    // About 4 tasks per thread, so a fast P core can take more than a slow E core.
+    // Start with about four claims per thread. Guided scheduling halves the
+    // final claims when both halves can still cover at least 32 rows.
     const std::int64_t want = static_cast<std::int64_t>(pool.size()) * tasks_per_thread();
     std::int64_t per = std::max(kMinTaskRows, (n + want - 1) / want);
     per = (per + kRows - 1) / kRows * kRows;
     const auto tasks = static_cast<int>((n + per - 1) / per);
+    using Pool = sched::ThreadPool;
+    const Pool::Shape shape{sizeof(typename L::T) == 2 ? "bf16" : "fp32", n, k};
+    if (pool.gemv_policy() != Pool::Policy::single && per >= 2 * kMinTaskRows) {
+        const auto unit = (per / 2 + kRows - 1) / kRows * kRows;
+        const auto units = (n + unit - 1) / unit;
+        if (units <= 65535) {
+            auto range = [&](int begin, int end) {
+                rows<L>(pw, px, k, py, begin * unit, std::min(n, end * unit));
+            };
+            pool.run_ranges(static_cast<int>(units), range, shape, pool.gemv_policy());
+            return;
+        }
+    }
     auto task = [&](int t) {
         const std::int64_t r0 = static_cast<std::int64_t>(t) * per;
         rows<L>(pw, px, k, py, r0, std::min(n, r0 + per));
     };
-    pool.run(tasks, task);
+    pool.run(tasks, task, shape);
 }
 
 // ---- Small batches (speculative decoding's verification) ----------------------------------

@@ -1,11 +1,13 @@
 #include "sched/thread_pool.h"
 
+#include <pthread.h>
 #include <pthread/qos.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <string_view>
 
 #include "runtime/check.h"
 
@@ -50,6 +52,17 @@ inline void cpu_relax() { __builtin_arm_yield(); }
 
 ThreadPool::ThreadPool(int n_threads) {
     BIBBITY_CHECK(n_threads >= 1, "ThreadPool: need at least one thread");
+    if (const char* mode = std::getenv("BIBBITY_GEMV_SCHEDULE")) {
+        const std::string_view name(mode);
+        if (name == "baseline") gemv_policy_ = Policy::single;
+        if (name == "weighted") {
+            if (const char* map = std::getenv("BIBBITY_CPU_CLASSES")) classes_ = map;
+            if (!classes_.empty() && classes_.size() == std::thread::hardware_concurrency() &&
+                classes_.find_first_not_of("EP") == std::string::npos) {
+                gemv_policy_ = Policy::weighted;
+            }
+        }
+    }
     workers_.reserve(static_cast<std::size_t>(n_threads - 1));
     for (int i = 1; i < n_threads; ++i) workers_.emplace_back([this] { worker_loop(); });
 }
@@ -64,10 +77,10 @@ ThreadPool::~ThreadPool() {
     for (std::thread& t : workers_) t.join();
 }
 
-void ThreadPool::run_raw(int n, TaskFn fn, void* ctx) {
+void ThreadPool::dispatch(int n, RangeFn fn, void* ctx, Shape shape, Policy policy) {
     if (n <= 0) return;
     if (workers_.empty() || n == 1) {
-        for (int i = 0; i < n; ++i) fn(ctx, i);
+        for (int i = 0; i < n; ++i) fn(ctx, i, i + 1);
         return;
     }
     BIBBITY_CHECK(n <= kMaxTasks, "ThreadPool::run: at most 65535 tasks");
@@ -78,10 +91,12 @@ void ThreadPool::run_raw(int n, TaskFn fn, void* ctx) {
     // Only this thread writes jobs, so it can read the generation relaxed. All tasks of the
     // previous job are finished (we waited for done_), so no worker is using fn_/ctx_.
     const std::uint32_t gen = gen_of(next_.load(std::memory_order_relaxed)) + 1;
+    policy_.store(policy, std::memory_order_relaxed);
+    if (timed) pairs_.store(0, std::memory_order_relaxed);
     fn_.store(fn, std::memory_order_relaxed);
     ctx_.store(ctx, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
-    next_.store(pack(gen, n, 0), std::memory_order_release);  // publishes the three above
+    next_.store(pack(gen, n, 0), std::memory_order_release);  // publishes the job
 
     // Wake the workers. seq_cst on both sides (here and in worker_loop) means a worker that
     // is about to sleep either sees the new seq_ or is counted in sleepers_ and notified.
@@ -101,14 +116,29 @@ void ThreadPool::run_raw(int n, TaskFn fn, void* ctx) {
     while (done_.load(std::memory_order_acquire) < n) cpu_relax();
     const Clock::time_point t2 = Clock::now();
     st_.jobs += 1;
-    st_.tasks += n;
+    // Each paired claim covers two units with one callback.
+    const int claims = n - pairs_.load(std::memory_order_relaxed);
+    st_.tasks += claims;
     st_.caller_tasks += mine;
     st_.run_ns += ns_between(t0, t2);
     st_.tail_ns += ns_between(t1, t2);
+    for (auto& b : breakdown_) {
+        if (!b.jobs) b.shape = shape;
+        if (b.shape.rows != shape.rows || b.shape.cols != shape.cols ||
+            std::string_view(b.shape.op) != shape.op) {
+            continue;
+        }
+        ++b.jobs;
+        b.tasks += claims;
+        b.run_ns += ns_between(t0, t2);
+        b.tail_ns += ns_between(t1, t2);
+        break;
+    }
 }
 
 void ThreadPool::reset_stats() {
     st_ = Stats{};
+    breakdown_ = {};
     busy_ns_.store(0, std::memory_order_relaxed);
 }
 
@@ -124,19 +154,30 @@ int ThreadPool::drain() {
     // Publication also orders the caller's stats setting for this generation.
     const bool timed = stats_on_.load(std::memory_order_relaxed);
     const std::uint32_t gen = gen_of(w);
-    const TaskFn fn = fn_.load(std::memory_order_relaxed);
+    const Policy policy = policy_.load(std::memory_order_relaxed);
+    bool efficiency = false;
+    if (policy == Policy::weighted && idx_of(w) < n_of(w)) {
+        // A migration can stale this hint. Only the CAS grants ownership.
+        std::size_t cpu = 0;
+        efficiency = pthread_cpu_number_np(&cpu) == 0 && cpu < classes_.size() &&
+                     classes_[cpu] == 'E';
+    }
+    const RangeFn fn = fn_.load(std::memory_order_relaxed);
     void* const ctx = ctx_.load(std::memory_order_relaxed);
     while (gen_of(w) == gen && idx_of(w) < n_of(w)) {
-        if (next_.compare_exchange_weak(w, w + 1, std::memory_order_acq_rel,
+        const int width = claim_width(policy, efficiency, n_of(w) - idx_of(w), size());
+        const auto end = w + static_cast<std::uint64_t>(width);
+        if (next_.compare_exchange_weak(w, end, std::memory_order_acq_rel,
                                         std::memory_order_acquire)) {
             const auto start = timed ? Clock::now() : Clock::time_point{};
-            fn(ctx, idx_of(w));
+            fn(ctx, idx_of(w), idx_of(w) + width);
             // Publish the duration before the caller can observe job completion.
             if (timed) {
                 busy_ns_.fetch_add(ns_between(start, Clock::now()), std::memory_order_relaxed);
+                if (width == 2) pairs_.fetch_add(1, std::memory_order_relaxed);
             }
             ++ran;
-            done_.fetch_add(1, std::memory_order_release);
+            done_.fetch_add(width, std::memory_order_release);
             w = next_.load(std::memory_order_acquire);
         }
         // On failure w now holds the current word: the loop re-checks it.

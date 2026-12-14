@@ -97,6 +97,7 @@ For each workload, run the following pair three times, reversing the order in th
 
 ```bash
 unset BIBBITY_THREADS BIBBITY_SPIN_US BIBBITY_TASKS_PER_THREAD BIBBITY_WEIGHTS
+unset BIBBITY_GEMV_SCHEDULE BIBBITY_CPU_CLASSES
 bin=./build/release/bibbity
 model=models/Qwen3.5-0.8B
 BIBBITY_THREADS=10 BIBBITY_SPIN_US=2000 caffeinate -i "$bin" spec-bench "$model" /tmp/ids.txt 128 1
@@ -110,7 +111,9 @@ caffeinate -i "$bin" spec-bench "$model" /tmp/ids.txt 128 1
 | --- | --- |
 | `BIBBITY_THREADS` | total threads including the caller, default `max(1, hw.ncpu − 2)`, override capped at 256 |
 | `BIBBITY_SPIN_US` | idle spin in microseconds, default 50, maximum 1,000,000. Workers check the deadline every 1,024 polls |
-| `BIBBITY_TASKS_PER_THREAD` | target tasks per thread for single-token GEMV, default 4, maximum 128. Intended for profiling |
+| `BIBBITY_GEMV_SCHEDULE` | `guided` (default) shrinks final claims, `baseline` keeps the original size, `weighted` also shrinks E-core claims |
+| `BIBBITY_CPU_CLASSES` | logical CPU map for `weighted`, from `python3 scripts/cpu_classes.py`. Missing or invalid maps use guided scheduling |
+| `BIBBITY_TASKS_PER_THREAD` | initial target tasks per thread for single-token GEMV, default 4, maximum 128. Intended for profiling |
 | `BIBBITY_WEIGHTS=f32` | widen weights to fp32 at load instead of reading bf16 from the mmap |
 | `BIBBITY_MODEL_DIR` | model path for the tests |
 

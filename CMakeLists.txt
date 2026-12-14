@@ -107,6 +107,12 @@ if(BIBBITY_BUILD_TESTS)
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     DISCOVERY_MODE PRE_TEST)
 
+  # Keep the fixed-size comparison path covered alongside the guided default.
+  add_test(NAME baseline_gemv COMMAND bibbity_tests
+    --gtest_filter=OpsBf16.ParallelMatvecMatchesSerialAcrossSplitBoundary)
+  set_tests_properties(baseline_gemv PROPERTIES
+    ENVIRONMENT "BIBBITY_GEMV_SCHEDULE=baseline;BIBBITY_TASKS_PER_THREAD=4")
+
   # Allocation tests get their own binary: they replace the global operator new to count
   # allocations, and a replaced operator new would take over from ASan's own (losing its
   # new/delete mismatch checks) if it were linked into the main test binary.

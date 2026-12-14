@@ -41,32 +41,40 @@ for ((r = 1; r <= reps; r++)); do
             echo "profile-decode failed in repetition $r ($cfg)" >&2
             exit 1
         fi
+        if [[ " $cfg " == *" BIBBITY_GEMV_SCHEDULE=weighted "* ]] &&
+           ! grep -qx 'GEMV schedule weighted' "$out/diagnostics"; then
+            cat "$out/diagnostics" >&2
+            echo 'Weighted scheduling needs BIBBITY_CPU_CLASSES from scripts/cpu_classes.py' >&2
+            exit 1
+        fi
         line=$(
             awk 'function number(x) {return x ~ /^[0-9]+([.][0-9]+)?$/}
                  $1=="clean" {c=$2; t=$5}
+                 $1=="p95" {p=$2}
                  /caller waiting/ {w=$5}
                  $1=="thread-busy" {b=$7; gsub(/[()]/, "", b)}
                  $1=="switches" {s=$2}
                  END {
-                     if (!number(c) || !number(t) || !number(w) || b !~ /^[0-9]+%$/ || !number(s)) {
+                     if (!number(c) || !number(p) || !number(t) || !number(w) ||
+                         b !~ /^[0-9]+%$/ || !number(s)) {
                          print "Missing or invalid profile-decode metrics" > "/dev/stderr"
                          exit 1
                      }
-                     printf "%s %s %s %s %s", c, t, w, b, s}' "$out/profile")
+                     printf "%s %s %s %s %s %s", c, t, w, b, s, p}' "$out/profile")
         echo "$line" >>"$out/$i"
-        printf 'rep %d  %-48s  ms/token %s  tok/s %s  straggler ms %s  busy %s  involuntary/tok %s\n' \
+        printf 'rep %d  %-48s  ms/token %s  tok/s %s  straggler ms %s  busy %s  involuntary/tok %s  p95 ms %s\n' \
             "$r" "${cfg:-default}" $line
         i=$((i + 1))
     done
 done
 
 echo
-echo "| config | median ms/token | median tok/s | straggler ms/token | thread-busy | involuntary switches/token |"
-echo "| --- | --- | --- | --- | --- | --- |"
+echo "| config | median ms/token | median tok/s | straggler ms/token | thread-busy | involuntary switches/token | p95 ms in median run |"
+echo "| --- | --- | --- | --- | --- | --- | --- |"
 i=0
 for cfg in "$@"; do
     sort -n -k1 "$out/$i" | awk -v cfg="${cfg:-default}" '{a[NR]=$0} END {
         split(a[int((NR+1)/2)], m, " ");
-        printf "| %s | %s | %s | %s | %s | %s |\n", cfg, m[1], m[2], m[3], m[4], m[5]}'
+        printf "| %s | %s | %s | %s | %s | %s | %s |\n", cfg, m[1], m[2], m[3], m[4], m[5], m[6]}'
     i=$((i + 1))
 done
