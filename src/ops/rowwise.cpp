@@ -7,6 +7,7 @@
 
 #include "ops/check_shapes.h"
 #include "ops/ops.h"
+#include "sched/thread_pool.h"
 
 namespace bibbity::ops {
 
@@ -39,6 +40,26 @@ float inv_rms(const float* row, std::int64_t dim, float eps) {
     return 1.0f / std::sqrt(sum_sq / static_cast<float>(dim) + eps);
 }
 
+// Split rows across the pool when there are enough elements to pay for waking it.
+// Each row keeps its own in-order sum, so results do not depend on the thread count.
+// Decode-sized calls (one token) stay on the calling thread.
+template <class F>
+void for_rows(std::int64_t rows, std::int64_t dim, const char* name, F f) {
+    constexpr std::int64_t kParallelMin = std::int64_t{1} << 16;
+    constexpr std::int64_t kTaskElems = std::int64_t{1} << 14;
+    sched::ThreadPool& pool = sched::pool();
+    if (rows * dim < kParallelMin || rows < 2 || pool.size() == 1) {
+        f(0, rows);
+        return;
+    }
+    const std::int64_t per = std::max<std::int64_t>(1, kTaskElems / dim);
+    auto task = [&](int t) {
+        const std::int64_t begin = t * per;
+        f(begin, std::min(rows, begin + per));
+    };
+    pool.run(static_cast<int>((rows + per - 1) / per), task, {name, rows, dim});
+}
+
 // Shared body of the two RMSNorms. `offset` is 1 for (1 + w) and 0 for plain w.
 void rmsnorm_impl(ConstTensorView x, ConstTensorView w, float eps, float offset, TensorView out) {
     check_row_op(x, out);
@@ -46,15 +67,19 @@ void rmsnorm_impl(ConstTensorView x, ConstTensorView w, float eps, float offset,
     const std::int64_t dim = x.shape(x.rank() - 1);
     const std::int64_t rows = detail::rows_of(x);
     const float* pw = w.data();
-    for (std::int64_t r = 0; r < rows; ++r) {
-        const float* in = x.data() + r * dim;
-        float* o = out.data() + r * dim;
-        const float scale = inv_rms(in, dim, eps);
-        for (std::int64_t i = 0; i < dim; ++i) {
-            // (x * scale) first, then the weight: the same order HF uses.
-            o[i] = (in[i] * scale) * (offset + pw[i]);
+    const float* px = x.data();
+    float* pout = out.data();
+    for_rows(rows, dim, "rmsnorm", [=](std::int64_t r0, std::int64_t r1) {
+        for (std::int64_t r = r0; r < r1; ++r) {
+            const float* in = px + r * dim;
+            float* o = pout + r * dim;
+            const float scale = inv_rms(in, dim, eps);
+            for (std::int64_t i = 0; i < dim; ++i) {
+                // (x * scale) first, then the weight: the same order HF uses.
+                o[i] = (in[i] * scale) * (offset + pw[i]);
+            }
         }
-    }
+    });
 }
 
 }  // namespace
@@ -103,18 +128,22 @@ void l2norm(ConstTensorView x, float eps, TensorView out) {
     check_row_op(x, out);
     const std::int64_t dim = x.shape(x.rank() - 1);
     const std::int64_t rows = detail::rows_of(x);
-    for (std::int64_t r = 0; r < rows; ++r) {
-        const float* in = x.data() + r * dim;
-        float* o = out.data() + r * dim;
-        float sum_sq = 0.0f;
-        for (std::int64_t i = 0; i < dim; ++i) {
-            sum_sq += in[i] * in[i];
+    const float* px = x.data();
+    float* pout = out.data();
+    for_rows(rows, dim, "l2norm", [=](std::int64_t r0, std::int64_t r1) {
+        for (std::int64_t r = r0; r < r1; ++r) {
+            const float* in = px + r * dim;
+            float* o = pout + r * dim;
+            float sum_sq = 0.0f;
+            for (std::int64_t i = 0; i < dim; ++i) {
+                sum_sq += in[i] * in[i];
+            }
+            const float scale = 1.0f / std::sqrt(sum_sq + eps);
+            for (std::int64_t i = 0; i < dim; ++i) {
+                o[i] = in[i] * scale;
+            }
         }
-        const float scale = 1.0f / std::sqrt(sum_sq + eps);
-        for (std::int64_t i = 0; i < dim; ++i) {
-            o[i] = in[i] * scale;
-        }
-    }
+    });
 }
 
 }  // namespace bibbity::ops

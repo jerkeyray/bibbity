@@ -7,6 +7,7 @@
 
 #include "ops/check_shapes.h"
 #include "ops/ops.h"
+#include "sched/thread_pool.h"
 
 namespace bibbity::ops {
 
@@ -56,6 +57,28 @@ void sigmoid_block(const float* x, float* out, std::int64_t n, bool times_x) {
     }
 }
 
+// Split a long elementwise op across the pool. Each element is computed the same way
+// whatever thread runs it, so results do not depend on the thread count. Below the
+// threshold (every decode-sized call) the work stays on the calling thread: waking the
+// pool costs a few microseconds, more than the op itself.
+constexpr std::int64_t kParallelMin = std::int64_t{1} << 16;
+constexpr std::int64_t kTaskElems = std::int64_t{1} << 14;  // a multiple of the 256 block
+
+template <class F>
+void for_blocks(std::int64_t n, const char* name, F f) {
+    sched::ThreadPool& pool = sched::pool();
+    if (n < kParallelMin || pool.size() == 1) {
+        f(0, n);
+        return;
+    }
+    const auto tasks = static_cast<int>((n + kTaskElems - 1) / kTaskElems);
+    auto task = [&](int t) {
+        const std::int64_t begin = t * kTaskElems;
+        f(begin, std::min(n, begin + kTaskElems));
+    };
+    pool.run(tasks, task, {name, n, 1});
+}
+
 }  // namespace
 
 // Each loop reads element i of every input before writing element i of out, so out may be
@@ -77,20 +100,27 @@ void mul(ConstTensorView a, ConstTensorView b, TensorView out) {
     const float* pa = a.data();
     const float* pb = b.data();
     float* po = out.data();
-    const std::int64_t n = out.numel();
-    for (std::int64_t i = 0; i < n; ++i) {
-        po[i] = pa[i] * pb[i];
-    }
+    for_blocks(out.numel(), "mul", [=](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t i = begin; i < end; ++i) po[i] = pa[i] * pb[i];
+    });
 }
 
 void sigmoid(ConstTensorView x, TensorView out) {
     check_unary(x, out);
-    sigmoid_block(x.data(), out.data(), out.numel(), false);
+    const float* px = x.data();
+    float* po = out.data();
+    for_blocks(out.numel(), "sigmoid", [=](std::int64_t begin, std::int64_t end) {
+        sigmoid_block(px + begin, po + begin, end - begin, false);
+    });
 }
 
 void silu(ConstTensorView x, TensorView out) {
     check_unary(x, out);
-    sigmoid_block(x.data(), out.data(), out.numel(), true);
+    const float* px = x.data();
+    float* po = out.data();
+    for_blocks(out.numel(), "silu", [=](std::int64_t begin, std::int64_t end) {
+        sigmoid_block(px + begin, po + begin, end - begin, true);
+    });
 }
 
 }  // namespace bibbity::ops
