@@ -71,7 +71,7 @@ if(BIBBITY_BUILD_BENCH)
 endif()
 
 # ---------------------------------------------------------------------------
-# Engine: every .cpp under src/ except main.cpp goes into bibbity_core.
+# Engine: every .cpp under src/ except main.cpp, counting/ and research/ goes into bibbity_core.
 # ---------------------------------------------------------------------------
 file(GLOB_RECURSE BIBBITY_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/*.cpp)
 list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/main\\.cpp$")
@@ -79,14 +79,20 @@ list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/main\\.cpp$")
 # linked into binaries that want that (the CLI's --trace, the allocation tests), never into
 # the library: in the main test binary it would take over from ASan's operator new.
 list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/counting/.*")
+# Research experiments (prefix-cache, lossy-checkpoint and speculation studies) build as
+# their own library on top of the engine, so the core never depends on them.
+list(FILTER BIBBITY_SOURCES EXCLUDE REGEX ".*/src/research/.*")
+file(GLOB_RECURSE BIBBITY_RESEARCH_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/research/*.cpp)
 set(BIBBITY_COUNTING_SOURCES ${PROJECT_SOURCE_DIR}/src/counting/alloc_counter.cpp)
 
 add_library(bibbity_core STATIC ${BIBBITY_SOURCES})
 target_include_directories(bibbity_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(bibbity_core PUBLIC bibbity_flags "-framework Accelerate")
+add_library(bibbity_research STATIC ${BIBBITY_RESEARCH_SOURCES})
+target_link_libraries(bibbity_research PUBLIC bibbity_core)
 
 add_executable(bibbity ${PROJECT_SOURCE_DIR}/src/main.cpp ${BIBBITY_COUNTING_SOURCES})
-target_link_libraries(bibbity PRIVATE bibbity_core)
+target_link_libraries(bibbity PRIVATE bibbity_research)
 
 # ---------------------------------------------------------------------------
 # Tests: every tests/**/*_test.cpp into one gtest binary.
@@ -99,7 +105,7 @@ if(BIBBITY_BUILD_TESTS)
   file(GLOB_RECURSE BIBBITY_TEST_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/*_test.cpp)
   list(FILTER BIBBITY_TEST_SOURCES EXCLUDE REGEX ".*/tests/allocation/.*")
   add_executable(bibbity_tests ${BIBBITY_TEST_SOURCES})
-  target_link_libraries(bibbity_tests PRIVATE bibbity_core GTest::gtest_main)
+  target_link_libraries(bibbity_tests PRIVATE bibbity_research GTest::gtest_main)
   target_include_directories(bibbity_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)  # test_paths.h
   target_compile_definitions(bibbity_tests PRIVATE
     BIBBITY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

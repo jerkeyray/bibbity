@@ -5,7 +5,7 @@
 
 #include "layers/layers.h"
 #include "ops/ops.h"
-#include "research/int4.h"
+#include "ops/int4.h"
 #include "runtime/check.h"
 #include "runtime/trace.h"
 

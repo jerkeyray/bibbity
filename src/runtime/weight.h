@@ -22,9 +22,7 @@
 
 namespace bibbity {
 
-namespace research {
-class Int4Matrix;
-}
+class Int4Matrix;  // ops/int4.h
 
 enum class Int4Scale { Peak, Fitted };
 
@@ -61,7 +59,7 @@ class Weight {
     }
 
     static Weight w4a8(Bf16Matrix src, Int4Scale mode = Int4Scale::Peak);
-    const research::Int4Matrix& packed() const {
+    const Int4Matrix& packed() const {
         BIBBITY_CHECK(packed_ != nullptr, "expected a W4A8 matrix");
         return *packed_;
     }
@@ -88,7 +86,7 @@ class Weight {
     std::int64_t rows_ = 0;
     std::int64_t cols_ = 0;
     Tensor owned_;
-    std::shared_ptr<const research::Int4Matrix> packed_;
+    std::shared_ptr<const Int4Matrix> packed_;
     std::int64_t packed_bytes_ = 0;
     const std::uint16_t* bf16_ = nullptr;
 };

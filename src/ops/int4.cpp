@@ -1,4 +1,4 @@
-#include "research/int4.h"
+#include "ops/int4.h"
 
 #include <arm_neon.h>
 
@@ -7,7 +7,7 @@
 
 #include "ops/gemv_rows.h"
 
-namespace bibbity::research {
+namespace bibbity {
 
 namespace {
 
@@ -314,7 +314,7 @@ void Int4Matrix::project(const float* x, float* y, std::int64_t tokens, std::int
     }
 }
 
-}  // namespace bibbity::research
+}  // namespace bibbity
 
 namespace bibbity {
 
@@ -323,7 +323,7 @@ Weight Weight::w4a8(Bf16Matrix src, Int4Scale mode) {
     w.rows_ = src.rows;
     w.cols_ = src.cols;
     w.format_ = WeightFormat::W4A8;
-    w.packed_ = std::make_shared<research::Int4Matrix>(src, mode);
+    w.packed_ = std::make_shared<Int4Matrix>(src, mode);
     w.packed_bytes_ = w.packed_->bytes();
     return w;
 }

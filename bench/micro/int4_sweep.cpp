@@ -12,7 +12,7 @@
 
 #include "model/weights.h"
 #include "ops/ops.h"
-#include "research/int4.h"
+#include "ops/int4.h"
 #include "sample/rng.h"
 #include "sched/thread_pool.h"
 
@@ -33,9 +33,9 @@ T checked(Result<T> result) {
 
 struct Projection {
     Bf16Matrix w;
-    research::Int4Matrix packed;
+    Int4Matrix packed;
     Tensor x, y;
-    std::vector<research::Int4Matrix::Activation> scratch;
+    std::vector<Int4Matrix::Activation> scratch;
 
     Projection(Bf16Matrix matrix, Rng& rng)
         : w(matrix), packed(w), x({w.cols}), y({w.rows}), scratch(w.cols / 64) {

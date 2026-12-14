@@ -22,7 +22,7 @@ Bandwidth counts weight and scale bytes divided by elapsed time, relative to the
 
 ## How it works
 
-The [kernel](../../src/research/int4.cpp) groups 64 consecutive weights per row and stores one FP32 scale (maximum magnitude divided by seven). Each weight rounds to a signed integer from −7 to 7. A 32-byte payload plus four scale bytes costs 4.5 bits per weight. Four adjacent rows share a tile so each group of 64 signed INT8 activations can feed four dot products. Each activation group has its own scale based on its maximum magnitude divided by 127.
+The [kernel](../../src/ops/int4.cpp) groups 64 consecutive weights per row and stores one FP32 scale (maximum magnitude divided by seven). Each weight rounds to a signed integer from −7 to 7. A 32-byte payload plus four scale bytes costs 4.5 bits per weight. Four adjacent rows share a tile so each group of 64 signed INT8 activations can feed four dot products. Each activation group has its own scale based on its maximum magnitude divided by 127.
 
 The low and high nibbles of each byte hold weights 32 positions apart. Shifting the low nibble left and masking the high one places both signs in bit seven. The NEON signed dot product then sees 16 times the intended weights. Dividing the combined scale by 16 compensates for that factor. A [scalar test](../../tests/unit/int4_test.cpp) computes the quantized products directly from the original values and checks exact agreement.
 

@@ -2,7 +2,7 @@
 
 #include "ops/check_shapes.h"
 #include "ops/ops.h"
-#include "research/int4.h"
+#include "ops/int4.h"
 
 namespace bibbity::ops {
 

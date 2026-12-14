@@ -5,10 +5,10 @@
 #include <cmath>
 #include <vector>
 
-#include "research/int4.h"
+#include "ops/int4.h"
 #include "sample/rng.h"
 
-namespace bibbity::research {
+namespace bibbity {
 namespace {
 
 std::uint16_t bf16(float v) {
@@ -187,4 +187,4 @@ TEST(Int4DeathTest, RejectsIncompleteTilesAndShortScratch) {
 }
 
 }  // namespace
-}  // namespace bibbity::research
+}  // namespace bibbity

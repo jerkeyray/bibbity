@@ -5,7 +5,7 @@
 
 #include "runtime/weight.h"
 
-namespace bibbity::research {
+namespace bibbity {
 
 // Experimental, in-memory W4A8 projection. The checkpoint stays unchanged.
 // Supports the text model's dense shapes (rows divisible by 4, columns by 64).
@@ -45,4 +45,4 @@ class Int4Matrix {
     std::vector<Tile> tiles_;
 };
 
-}  // namespace bibbity::research
+}  // namespace bibbity

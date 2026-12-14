@@ -1,6 +1,6 @@
 #include "model/weights.h"
 
-#include "research/int4.h"
+#include "ops/int4.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -36,7 +36,7 @@ class Loader {
             // Keep the tiny DeltaNet control projections and optional draft
             // layer in BF16. Only main-model dense matrices use W4A8.
             if (format_ == WeightFormat::W4A8 && prefix_ == kPrefix && rows >= 64) {
-                if (rows % 4 || cols % 64 || cols > research::Int4Matrix::max_cols) {
+                if (rows % 4 || cols % 64 || cols > Int4Matrix::max_cols) {
                     error_ = "unsupported W4A8 shape for " + name;
                     return;
                 }
