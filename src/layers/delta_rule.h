@@ -89,6 +89,56 @@ inline void delta_rule_step(float* __restrict S, const float* __restrict k,
     }
 }
 
+// Undo one delta_rule_step given the same (k, v, decay, beta): an approximate inverse, for
+// studying rollback without a saved copy of S. Writing delta = beta (v − (γS)ᵀk) into row i
+// as k_i delta makes the step linear in S (γ = decay):
+//   S' = (I − β k kᵀ) γS + β k vᵀ.
+// (I − β k kᵀ) is a rank-one change of I, so Sherman–Morrison gives its inverse,
+// I + c k kᵀ with c = β / (1 − β kᵀk), and
+//   γS = (I + c k kᵀ)(S' − β k vᵀ),   S = γS / γ.
+// Two passes, like the forward step: subtract the write while summing u = (S' − β k vᵀ)ᵀk,
+// then add c k uᵀ and divide by γ. An error already in S' comes back multiplied by 1/γ,
+// and by 1/|γ (1 − β kᵀk)| along k, per undone token: small decay or β kᵀk near 1 loses
+// accuracy (bench/micro/inverse_rollback.cpp measures how much on real text). Singular, and
+// the result not finite, when γ = 0 or β kᵀk = 1. u holds Dv floats of scratch.
+inline void delta_rule_undo(float* __restrict S, const float* __restrict k,
+                            const float* __restrict v, float decay, float beta,
+                            float* __restrict u, std::int64_t Dk, std::int64_t Dv) {
+    double kk = 0;
+    for (std::int64_t i = 0; i < Dk; ++i) kk += static_cast<double>(k[i]) * k[i];
+    const float c = static_cast<float>(beta / (1.0 - beta * kk));
+    const float inv_decay = 1.0f / decay;
+    const std::int64_t vector_end = Dv - Dv % 4;
+    std::fill_n(u, Dv, 0.0f);
+    for (std::int64_t i = 0; i < Dk; ++i) {
+        float* row = S + i * Dv;
+        const float bk = -beta * k[i];
+        const float32x4_t bki = vdupq_n_f32(bk);
+        const float32x4_t ki = vdupq_n_f32(k[i]);
+        for (std::int64_t j = 0; j < vector_end; j += 4) {
+            const float32x4_t t = vfmaq_f32(vld1q_f32(row + j), bki, vld1q_f32(v + j));
+            vst1q_f32(row + j, t);
+            vst1q_f32(u + j, vfmaq_f32(vld1q_f32(u + j), t, ki));
+        }
+        for (std::int64_t j = vector_end; j < Dv; ++j) {
+            row[j] = std::fma(bk, v[j], row[j]);
+            u[j] = std::fma(row[j], k[i], u[j]);
+        }
+    }
+    const float32x4_t scale = vdupq_n_f32(inv_decay);
+    for (std::int64_t i = 0; i < Dk; ++i) {
+        float* row = S + i * Dv;
+        const float32x4_t cki = vdupq_n_f32(c * k[i]);
+        for (std::int64_t j = 0; j < vector_end; j += 4) {
+            const float32x4_t t = vfmaq_f32(vld1q_f32(row + j), cki, vld1q_f32(u + j));
+            vst1q_f32(row + j, vmulq_f32(t, scale));
+        }
+        for (std::int64_t j = vector_end; j < Dv; ++j) {
+            row[j] = std::fma(c * k[i], u[j], row[j]) * inv_decay;
+        }
+    }
+}
+
 // The same recurrence over a run of tokens, for columns [j0, j0 + 4 * W) of one head.
 // Column j of S only ever meets column j of v, recall, delta and o, so column blocks are
 // independent and can run on different threads. Within the block, token t's write and read
